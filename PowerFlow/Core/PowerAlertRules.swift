@@ -1,7 +1,7 @@
 import Foundation
 
 nonisolated enum PowerAlertKind: String, Sendable, CaseIterable {
-    case highPower, lowBattery, thermal, batteryAssist
+    case highPower, lowBattery, thermal, batteryAssist, chargeTarget
 }
 
 nonisolated enum PowerAlertThermalLevel: Sendable {
@@ -23,6 +23,59 @@ nonisolated struct PowerAlertEvent: Sendable, Equatable {
     let date: Date
     let observedValue: Double?
     let threshold: Double?
+}
+
+/// A charge milestone is an edge, independent of the timed anomaly alerts.
+/// Only a confirmed milestone survives app restarts, never a partial crossing.
+nonisolated struct ChargeReminderRule: Sendable {
+    let target: Int
+    private(set) var didRemind: Bool
+    private var sawBelowTarget = false
+    private var firstAtTarget: Date?
+    private var lastSample: Date?
+
+    init(target: Int = 80, didRemind: Bool = false) {
+        self.target = (min(100, max(50, target)) + 2) / 5 * 5
+        self.didRemind = didRemind
+    }
+
+    mutating func resetPending() {
+        sawBelowTarget = false
+        firstAtTarget = nil
+        lastSample = nil
+    }
+
+    mutating func observe(date: Date, isOnAC: Bool, batteryLevel: Int?) -> PowerAlertEvent? {
+        guard date.timeIntervalSinceReferenceDate.isFinite,
+              lastSample.map({ date > $0 }) ?? true else { return nil }
+        lastSample = date
+        guard isOnAC else {
+            didRemind = false
+            sawBelowTarget = false
+            firstAtTarget = nil
+            return nil
+        }
+        guard !didRemind else { return nil }
+        guard let level = batteryLevel, (0...100).contains(level) else {
+            firstAtTarget = nil
+            return nil
+        }
+        if level < target {
+            sawBelowTarget = true
+            firstAtTarget = nil
+            return nil
+        }
+        guard sawBelowTarget else { return nil }
+        // Confirm on a second reading at the normal 2/5/10 s sampling cadence.
+        guard let firstAtTarget, date.timeIntervalSince(firstAtTarget) <= 15 else {
+            self.firstAtTarget = date
+            return nil
+        }
+        guard date.timeIntervalSince(firstAtTarget) >= 1 else { return nil }
+        didRemind = true
+        return PowerAlertEvent(kind: .chargeTarget, date: date, observedValue: Double(level),
+                               threshold: Double(target))
+    }
 }
 
 /// Pure, deterministic local alert policy. The notification permission/lifecycle

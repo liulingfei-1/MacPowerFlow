@@ -11,8 +11,11 @@ source=(root/'Helper/MacPowerFlowHelperMain.swift').read_text()
 source=source[:source.index('@main\nprivate enum MacPowerFlowHelperMain')]
 (out/'HelperChecks.swift').write_text(source+(root/'Tests/PrivilegedHelperTests/checks.swift').read_text())
 PY
+xcrun clang -c "$project_dir/PowerFlow/SMC.c" -o "$test_dir/SMC.o"
 xcrun swiftc -swift-version 5 -parse-as-library \
-  -import-objc-header "$project_dir/Shared/PrivilegedMetricsXPCProtocol.h" \
+  -import-objc-header "$project_dir/Helper/Helper-Bridging-Header.h" \
+  "$project_dir/Helper/FanBoost.swift" "$test_dir/SMC.o" -framework IOKit \
+  "$project_dir/Tests/PrivilegedHelperTests/FanBoostChecks.swift" \
   "$project_dir/Shared/MPFPrivilegedService.swift" "$test_dir/HelperChecks.swift" \
   -o "$test_dir/helper-tests"
 "$test_dir/helper-tests" "$@"
@@ -22,6 +25,7 @@ xcrun swiftc -swift-version 5 -parse-as-library \
   "$project_dir/PowerFlow/Core/PowerMetricsCore.swift" \
   "$project_dir/PowerFlow/Core/PowerMetricsFrameDecoder.swift" \
   "$project_dir/PowerFlow/PrivilegedPowerSampler.swift" \
+  "$project_dir/PowerFlow/FanControl.swift" \
   "$project_dir/Tests/PrivilegedHelperTests/sampler-checks.swift" \
   "$test_dir/runner.o" -framework Security -framework Foundation \
   -o "$test_dir/sampler-tests"

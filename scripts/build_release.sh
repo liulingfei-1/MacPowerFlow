@@ -7,12 +7,17 @@ project_dir="$(cd -- "${script_dir}/.." && pwd -P)"
 project_file="${project_dir}/MacPowerFlow.xcodeproj"
 scheme="MacPowerFlow"
 product_name="MacPowerFlow.app"
-archive_name="MacPowerFlow-1.7.0.zip"
+archive_name="MacPowerFlow-1.9.1.zip"
 dist_dir="${project_dir}/dist"
 backup_dir="${project_dir}/.build/previous-releases"
 output_archive="${dist_dir}/${archive_name}"
 
-for command_name in git tar xcodebuild codesign ditto xattr; do
+case "${1:-}" in
+    "") builder=xcodebuild ;;
+    --command-line-tools) builder=xcrun ;;
+    *) echo "Usage: bash scripts/build_release.sh [--command-line-tools]" >&2; exit 2 ;;
+esac
+for command_name in git tar "$builder" codesign ditto xattr; do
     if ! command -v "${command_name}" >/dev/null 2>&1; then
         echo "错误：找不到 ${command_name}，请安装并选择完整的 Xcode。" >&2
         exit 1
@@ -21,11 +26,6 @@ done
 
 if [[ ! -d "${project_file}" ]]; then
     echo "错误：找不到工程 ${project_file}" >&2
-    exit 1
-fi
-
-if [[ "$(uname -m)" != "arm64" ]]; then
-    echo "错误：MacPowerFlow 当前只支持在 Apple Silicon Mac 上构建。" >&2
     exit 1
 fi
 
@@ -76,18 +76,22 @@ done < <(
         --others --exclude-standard -z -- "${source_items[@]}"
 )
 
-echo "正在构建 MacPowerFlow Release（arm64）…"
-xcodebuild \
+echo "正在构建 MacPowerFlow Release（arm64 + x86_64）…"
+if [[ "$builder" == xcrun ]]; then
+    (cd "$source_root" && bash "$script_dir/build_clt.sh" "$derived_data/Build/Products/Release" Release)
+else
+    xcodebuild \
     -quiet \
     -project "${source_root}/MacPowerFlow.xcodeproj" \
     -scheme "${scheme}" \
     -configuration Release \
     -destination "generic/platform=macOS" \
     -derivedDataPath "${derived_data}" \
-    ARCHS=arm64 \
+    ARCHS="arm64 x86_64" \
     ONLY_ACTIVE_ARCH=NO \
     CODE_SIGNING_ALLOWED=NO \
     build
+fi
 
 built_app="${derived_data}/Build/Products/Release/${product_name}"
 if [[ ! -d "${built_app}" ]]; then
@@ -106,6 +110,15 @@ if [[ ! -f "${helper_path}" || ! -f "${installer_path}" ]]; then
     echo "错误：应用包缺少增强服务或首次安装器。" >&2
     exit 1
 fi
+
+for executable in "$helper_path" "$installer_path" "$staged_app/Contents/MacOS/MacPowerFlow"; do
+    archs="$(xcrun lipo -archs "$executable")"
+    if [[ " $archs " != *" arm64 "* || " $archs " != *" x86_64 "* ]]; then
+        echo "缺少必需架构 $executable ($archs)" >&2
+        exit 1
+    fi
+    echo "$(basename "$executable") $archs"
+done
 
 codesign \
     --force \

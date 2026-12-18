@@ -20,7 +20,12 @@ typedef struct {
     uint64_t powerAvailabilityMask;
     double sampleStartTime; // Date epoch seconds, for display/export only
     double sampleEndTime;
-    double sampleDuration; // Actual monotonic energy integration interval
+    double sampleDuration; // Monotonic time between application polls
+    double cpuWindowStart; // Epoch seconds for each domain's energy interval
+    double cpuWindowEnd;
+    double gpuWindowStart;
+    double gpuWindowEnd;
+    BOOL cpuUsesCLPC;
     BOOL hasValidEnergySample;
     int32_t sampleStatus;
 

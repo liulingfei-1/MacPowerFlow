@@ -20,11 +20,22 @@ private final class SystemPowerNotificationClient: PowerNotificationClient {
 }
 
 /// Optional, local-only notifications. Constructing or observing this object
-/// never asks for permission. The user must explicitly call setEnabled(true).
+/// never asks for permission. Only an explicit switch-on can request access.
 @MainActor
 final class PowerAlerts: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     @Published private(set) var enabled = false
     @Published private(set) var requestedEnabled = false
+    @Published private(set) var chargeReminderRequested = false
+    @Published var chargeTarget = 80 {
+        didSet {
+            let next = ChargeReminderRule(target: chargeTarget)
+            if chargeTarget != next.target { chargeTarget = next.target }
+            guard next.target != chargeRule.target else { return }
+            chargeRule = next
+            preferences.set(chargeTarget, forKey: "alerts.chargeTarget")
+            preferences.removeObject(forKey: "alerts.remindedTarget")
+        }
+    }
     @Published private(set) var status = "通知已关闭"
     @Published var highPowerThreshold: Double = 50 {
         didSet {
@@ -38,6 +49,10 @@ final class PowerAlerts: NSObject, ObservableObject, UNUserNotificationCenterDel
     private let notificationClient: any PowerNotificationClient
     private let preferences: UserDefaults
     private var rules = PowerAlertRules()
+    private var chargeRule = ChargeReminderRule()
+    private var authorized = false
+    private var chargeReminderEnabled: Bool { authorized && chargeReminderRequested }
+    private var requestingPermission = false
     private var authorizationTask: Task<Void, Never>?
     private var authorizationGeneration = 0
 
@@ -50,56 +65,93 @@ final class PowerAlerts: NSObject, ObservableObject, UNUserNotificationCenterDel
         highPowerThreshold = PowerAlertRules.normalizedThreshold(stored ?? 50)
         rules.setHighPowerThreshold(highPowerThreshold)
         requestedEnabled = preferences.bool(forKey: "alerts.enabled")
+        chargeReminderRequested = preferences.bool(forKey: "alerts.chargeReminder")
+        let target = preferences.object(forKey: "alerts.chargeTarget") as? Int ?? 80
+        let remindedTarget = preferences.object(forKey: "alerts.remindedTarget") as? Int
+        chargeRule = ChargeReminderRule(target: target, didRemind: remindedTarget == target)
+        chargeTarget = chargeRule.target
     }
 
-    /// Restore only an explicit saved choice. Reading permission never opens a prompt.
+    /// Restoring or revisiting settings only checks permission, never prompts.
     func restorePreferences() {
-        guard authorizationTask == nil else { return }
-        authorizationGeneration &+= 1
-        let generation = authorizationGeneration
-        guard requestedEnabled else { return }
-        authorizationTask = Task { [weak self] in
-            guard let self else { return }
-            let authorization = await notificationClient.authorizationStatus()
-            guard !Task.isCancelled, generation == authorizationGeneration else { return }
-            authorizationTask = nil
-            enabled = authorization == .authorized || authorization == .provisional
-            rules.resetPending()
-            status = enabled ? "已恢复提醒设置" : "提醒偏好已保存，请在系统设置中允许通知"
-        }
+        guard requestedEnabled || chargeReminderRequested, authorizationTask == nil else { return }
+        checkPermission(request: false)
     }
 
     func setEnabled(_ value: Bool) {
         requestedEnabled = value
         preferences.set(value, forKey: "alerts.enabled")
-        if !value {
+        updatePermission(enabling: value)
+    }
+
+    func setChargeReminder(_ value: Bool) {
+        if value != chargeReminderRequested { chargeRule.resetPending() }
+        chargeReminderRequested = value
+        preferences.set(value, forKey: "alerts.chargeReminder")
+        updatePermission(enabling: value)
+    }
+
+    private func updatePermission(enabling: Bool) {
+        if !requestedEnabled && !chargeReminderRequested {
             authorizationGeneration &+= 1
             authorizationTask?.cancel()
             authorizationTask = nil
-            enabled = false
-            status = "通知已关闭"
-            rules.resetPending()
-            return
+            requestingPermission = false
+            applyPermission(false)
+        } else if authorized {
+            applyPermission(true)
+        } else if enabling && !requestingPermission {
+            // An explicit opt-in takes priority over a pending read-only restore.
+            authorizationTask?.cancel()
+            checkPermission(request: true)
         }
-        guard !enabled, authorizationTask == nil else { return }
+    }
+
+    private func applyPermission(_ granted: Bool) {
+        if granted != authorized { chargeRule.resetPending() }
+        authorized = granted
+        let anomaliesEnabled = granted && requestedEnabled
+        if enabled != anomaliesEnabled {
+            enabled = anomaliesEnabled
+            rules.resetPending()
+        }
+        if !requestedEnabled && !chargeReminderRequested {
+            status = "通知已关闭"
+        } else if !granted {
+            status = "提醒偏好已保存，请在系统设置 → 通知中允许 MacPowerFlow"
+        } else if enabled {
+            status = "异常持续 30 秒后提醒，同类提醒间隔至少 10 分钟"
+        } else {
+            status = "电量达标提醒已开启，每次接电提醒一次"
+        }
+    }
+
+    private func checkPermission(request: Bool) {
         authorizationGeneration &+= 1
         let generation = authorizationGeneration
+        requestingPermission = request
         status = "正在检查通知权限…"
         authorizationTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if generation == authorizationGeneration {
+                    authorizationTask = nil
+                    requestingPermission = false
+                }
+            }
             do {
-                let granted = try await notificationClient.requestAuthorization()
+                let granted: Bool
+                if request {
+                    granted = try await notificationClient.requestAuthorization()
+                } else {
+                    let result = await notificationClient.authorizationStatus()
+                    granted = result == .authorized || result == .provisional
+                }
                 guard !Task.isCancelled, generation == authorizationGeneration else { return }
-                authorizationTask = nil
-                rules.resetPending()
-                enabled = granted
-                status = granted
-                    ? "通知已开启 · 持续30秒触发，同类提醒间隔至少10分钟"
-                    : "未获通知权限，请在系统设置 → 通知中允许 MacPowerFlow"
+                applyPermission(granted)
             } catch {
                 guard !Task.isCancelled, generation == authorizationGeneration else { return }
-                authorizationTask = nil
-                enabled = false
+                applyPermission(false)
                 status = "无法开启通知，请检查系统通知设置"
             }
         }
@@ -113,6 +165,15 @@ final class PowerAlerts: NSObject, ObservableObject, UNUserNotificationCenterDel
         systemWatts: Double?,
         thermalState: ProcessInfo.ThermalState
     ) {
+        // Clear a saved milestone even if the user unplugged while alerts were off.
+        if chargeReminderEnabled || (!isOnAC && chargeRule.didRemind) {
+            let hadReminded = chargeRule.didRemind
+            if let event = chargeRule.observe(date: date, isOnAC: isOnAC, batteryLevel: batteryLevel) {
+                deliver(event)
+            } else if hadReminded && !chargeRule.didRemind {
+                preferences.removeObject(forKey: "alerts.remindedTarget")
+            }
+        }
         guard enabled else { return }
         let level: PowerAlertThermalLevel
         switch thermalState {
@@ -136,6 +197,10 @@ final class PowerAlerts: NSObject, ObservableObject, UNUserNotificationCenterDel
     private func deliver(_ event: PowerAlertEvent) {
         let content = UNMutableNotificationContent()
         switch event.kind {
+        case .chargeTarget:
+            guard let level = event.observedValue else { return }
+            content.title = "已达到 \(chargeTarget)% 充电目标"
+            content.body = "当前电量 \(Int(level))%。如需停止充电，可拔下电源。"
         case .highPower:
             content.title = "整机功耗持续偏高"
             content.body = "功耗已连续30秒达到 \(watts(event.threshold)) W 或以上，当前约 \(watts(event.observedValue)) W。"
@@ -155,16 +220,29 @@ final class PowerAlerts: NSObject, ObservableObject, UNUserNotificationCenterDel
             identifier: "MacPowerFlow.\(event.kind.rawValue).\(UUID().uuidString)",
             content: content, trigger: nil
         )
-        let generation = authorizationGeneration
         Task { [weak self] in
-            guard let self, enabled, generation == authorizationGeneration else { return }
+            guard let self, canDeliver(event) else { return }
             do {
                 try await notificationClient.deliver(request)
+                if event.kind == .chargeTarget, chargeRule.didRemind, event.threshold == Double(chargeTarget) {
+                    preferences.set(chargeTarget, forKey: "alerts.remindedTarget")
+                }
             } catch {
-                guard enabled, generation == authorizationGeneration else { return }
+                guard canDeliver(event) else { return }
+                if event.kind == .chargeTarget {
+                    // A rejected notification must not suppress the next genuine crossing.
+                    chargeRule = ChargeReminderRule(target: chargeTarget)
+                }
                 status = "提醒未能发送，请检查系统通知设置"
             }
         }
+    }
+
+    private func canDeliver(_ event: PowerAlertEvent) -> Bool {
+        if event.kind == .chargeTarget {
+            return chargeReminderEnabled && chargeRule.didRemind && event.threshold == Double(chargeTarget)
+        }
+        return enabled
     }
 
     private func watts(_ value: Double?) -> String {

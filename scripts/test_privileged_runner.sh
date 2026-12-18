@@ -6,4 +6,4 @@ trap 'find "$test_dir" -depth -delete' EXIT
 xcrun clang -fobjc-arc -fmodules -framework Foundation -framework Security \
   "$project_dir/PowerFlow/PrivilegedMetricsRunner.m" \
   "$project_dir/Tests/PrivilegedRunnerTests/main.m" -o "$test_dir/runner-tests"
-"$test_dir/runner-tests"
+"$test_dir/runner-tests" "$@"

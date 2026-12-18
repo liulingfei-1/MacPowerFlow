@@ -7,6 +7,8 @@
 @interface MPFPrivilegedMetricsRunner (Testing)
 - (void)connectToInstalledHelper;
 - (NSString *)exactRequirementForBundledHelper:(NSError **)error;
+- (NSString *)exactRequirementForCodeAtURL:(NSURL *)url expectedIdentifier:(NSString *)identifier
+                           checkNestedCode:(BOOL)nested operation:(NSString *)operation error:(NSError **)error;
 - (BOOL)codeAtURL:(NSURL *)url matchesExactRequirement:(NSString *)requirement;
 - (BOOL)installedConfigurationMatchesCurrentClient;
 - (BOOL)runAuthorizedInstaller:(NSError **)error;
@@ -47,9 +49,19 @@
 @property NSInteger interval;
 @property NSUInteger starts;
 @property BOOL busy;
+@property NSInteger fanPercent;
+@property NSUInteger fanWrites;
+@property NSInteger version;
 @end
 @implementation SamplingProxy
-- (void)protocolVersionWithReply:(void (^)(NSInteger))reply { reply(2); }
+- (void)protocolVersionWithReply:(void (^)(NSInteger))reply { reply(self.version ?: 4); }
+- (void)setFanBoostPercent:(NSInteger)percent durationSeconds:(NSInteger)seconds reply:(MPFFanReply)reply {
+    self.fanWrites++;
+    self.fanPercent = percent;
+    reply(YES, percent, seconds, nil);
+}
+- (void)recoverFanAutomaticWithReply:(MPFFanReply)reply { self.fanWrites++; reply(YES, 0, 0, nil); }
+- (void)queryFanBoostWithReply:(MPFFanReply)reply { reply(YES, self.fanPercent, self.fanPercent ? 240 : 0, nil); }
 - (void)startSamplingWithReply:(void (^)(BOOL, NSString *))reply { self.starts++; reply(NO, @"Legacy selector must not be used"); }
 - (void)startSamplingWithInterval:(NSInteger)seconds reply:(void (^)(BOOL, NSString *))reply {
     self.interval = seconds; self.starts++; reply(!self.busy, self.busy ? @"MPF_RETRY_SESSION_BUSY" : nil);
@@ -57,6 +69,29 @@
 - (void)stopSamplingWithReply:(void (^)(BOOL, NSString *))reply { reply(YES, nil); }
 - (void)queryLowPowerModeForSource:(NSInteger)source reply:(void (^)(BOOL, BOOL, NSString *))reply { reply(NO, NO, @"Not expected"); }
 - (void)setLowPowerModeForSource:(NSInteger)source enabled:(NSInteger)enabled reply:(void (^)(BOOL, BOOL, NSString *))reply { reply(NO, NO, @"Not expected"); }
+@end
+
+@interface FanPipe : NSObject
+@property (copy) void (^interruptionHandler)(void);
+@property (copy) void (^invalidationHandler)(void);
+@property (strong) NSXPCInterface *remoteObjectInterface;
+@property (strong) SamplingProxy *proxy;
+@property BOOL signedConnection;
+@property BOOL closed;
+@end
+@implementation FanPipe
+- (void)setCodeSigningRequirement:(NSString *)requirement { self.signedConnection = [requirement isEqual:@"test"]; }
+- (void)activate {}
+- (void)invalidate { self.closed = YES; }
+- (id)remoteObjectProxyWithErrorHandler:(void (^)(NSError *))handler { return self.proxy; }
+@end
+
+@interface FanRunner : TestRunner
+@property (strong) FanPipe *pipe;
+@property NSUInteger opens;
+@end
+@implementation FanRunner
+- (NSXPCConnection *)newFanConnection { self.opens++; return (NSXPCConnection *)self.pipe; }
 @end
 
 static void require(BOOL condition, NSString *message) {
@@ -74,8 +109,28 @@ static void start(TestRunner *runner, BOOL allow) {
 static void pauseBriefly(void) {
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
 }
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2) {
+            MPFPrivilegedMetricsRunner *client = [MPFPrivilegedMetricsRunner new];
+            NSString *bundle = [NSString stringWithUTF8String:argv[1]];
+            NSString *lib = [bundle stringByAppendingPathComponent:@"Contents/Library/LaunchServices"];
+            for (NSString *suffix in @[@"PrivilegedHelper", @"PrivilegedInstaller"]) {
+                NSString *identifier = [@"com.llf.MacPowerFlow." stringByAppendingString:suffix];
+                NSURL *url = [NSURL fileURLWithPath:[lib stringByAppendingPathComponent:identifier]];
+                NSError *error = nil;
+                NSString *expected = [client exactRequirementForCodeAtURL:url expectedIdentifier:identifier
+                                                          checkNestedCode:NO operation:suffix error:&error];
+                require(expected && !error && [expected componentsSeparatedByString:@"cdhash"].count == 3,
+                    error.localizedDescription ?: @"missing per-architecture identities");
+                require([client codeAtURL:url matchesExactRequirement:expected], @"universal tool must match both of its slices");
+                require(![client codeAtURL:[NSURL fileURLWithPath:bundle] matchesExactRequirement:expected], @"app cannot run as helper");
+                NSXPCConnection *pipe = [[NSXPCConnection alloc] initWithMachServiceName:@"local.MPF.Tests" options:0];
+                [pipe setCodeSigningRequirement:expected];
+                [pipe invalidate];
+            }
+            puts("PASS: both universal tools pass the production identity check and XPC requirement parser");
+        }
         for (NSNumber *allow in @[@NO, @YES]) {
             TestRunner *runner = [TestRunner new]; runner.preflight = YES;
             start(runner, allow.boolValue);
@@ -123,9 +178,9 @@ int main(void) {
             require(![runner configureSamplingInterval:2], @"active runner cannot mutate cadence in place");
             SamplingProxy *proxy = [SamplingProxy new];
             [runner setValue:proxy forKey:@"serviceProxy"];
-            dispatch_sync(worker(runner), ^{ [runner receivedProtocolVersion:2 generation:0]; });
+            dispatch_sync(worker(runner), ^{ [runner receivedProtocolVersion:4 generation:0]; });
             flush(runner);
-            require(proxy.starts == 1 && proxy.interval == interval.integerValue, @"selected cadence actually crosses v2 XPC");
+            require(proxy.starts == 1 && proxy.interval == interval.integerValue, @"selected cadence actually crosses v4 XPC");
             [runner stop]; flush(runner);
         }
         puts("PASS: fixed 2/5/10 second intervals cross XPC; invalid and in-place interval changes rejected");
@@ -133,16 +188,16 @@ int main(void) {
         start(oldProtocol, NO);
         SamplingProxy *oldProxy = [SamplingProxy new];
         [oldProtocol setValue:oldProxy forKey:@"serviceProxy"];
-        dispatch_sync(worker(oldProtocol), ^{ [oldProtocol receivedProtocolVersion:1 generation:0]; });
+        dispatch_sync(worker(oldProtocol), ^{ [oldProtocol receivedProtocolVersion:2 generation:0]; });
         require(oldProtocol.state == MPFPrivilegedMetricsRunnerStateFailed && oldProxy.starts == 0,
-                @"v1 helper rejected before sending unknown v2 selector");
-        require(oldProtocol.installations == 0, @"protocol mismatch never authorizes implicitly");
-        puts("PASS: v1 helper fails safely before new selector and never auto-installs");
+                @"v2 helper rejected before sending unknown v4 selector");
+        require(oldProtocol.needsUpdate && oldProtocol.installations == 0, @"protocol mismatch never authorizes implicitly");
+        puts("PASS: v2 helper fails safely before new selector and never auto-installs");
         TestRunner *busy = [TestRunner new];
         start(busy, NO);
         SamplingProxy *busyProxy = [SamplingProxy new]; busyProxy.busy = YES;
         [busy setValue:busyProxy forKey:@"serviceProxy"];
-        dispatch_sync(worker(busy), ^{ [busy receivedProtocolVersion:2 generation:0]; });
+        dispatch_sync(worker(busy), ^{ [busy receivedProtocolVersion:4 generation:0]; });
         flush(busy); [busy stop]; flush(busy);
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
         flush(busy);
@@ -158,6 +213,44 @@ int main(void) {
         require(rejected && invalidPower.connections == 0 && invalidPower.installations == 0,
                 @"invalid power source rejected before connection/auth");
         puts("PASS: invalid low-power source never connects or authorizes");
+        FanRunner *fan = [FanRunner new];
+        fan.helperMatches = YES;
+        fan.clientMatches = YES;
+        fan.pipe = [FanPipe new];
+        fan.pipe.proxy = [SamplingProxy new];
+        __block NSInteger fanResult = -2;
+        __block NSUInteger fanReplies = 0;
+        MPFFanReply fanReply = ^(BOOL success, NSInteger actual, NSInteger remaining, NSString *message) {
+            fanReplies++;
+            fanResult = success ? actual : -1;
+        };
+        [fan setFanBoostPercent:50 durationSeconds:300 completion:fanReply];
+        pauseBriefly();
+        require(fanResult == -1 && fan.opens == 0, @"unapproved preset must never open a connection");
+        [fan setFanBoostPercent:85 durationSeconds:300 completion:fanReply];
+        pauseBriefly();
+        require(fanResult == 85 && fan.pipe.signedConnection && !fan.pipe.closed, @"authenticated fan lease");
+        [fan queryFanBoostWithCompletion:fanReply];
+        pauseBriefly();
+        require(fan.opens == 1 && fanResult == 85 && !fan.pipe.closed, @"query must retain the lease");
+        [fan setFanBoostPercent:0 durationSeconds:0 completion:fanReply];
+        pauseBriefly();
+        require(fanResult == 0 && fan.pipe.closed && fanReplies == 4, @"release completes once and closes");
+        for (NSNumber *duration in @[@20, @(-1)]) {
+            [fan setFanBoostPercent:70 durationSeconds:duration.integerValue completion:fanReply];
+            pauseBriefly();
+            require(fanResult == 70, @"short trial and continuous modes cross XPC");
+            [fan setFanBoostPercent:0 durationSeconds:0 completion:fanReply];
+            pauseBriefly();
+        }
+        [fan recoverFanAutomaticWithCompletion:fanReply];
+        pauseBriefly();
+        require(fanResult == 0 && fan.pipe.proxy.fanWrites == 7, @"explicit recovery");
+        fan.pipe.proxy.version = 3;
+        [fan setFanBoostPercent:70 durationSeconds:300 completion:fanReply];
+        pauseBriefly();
+        require(fanResult == -1 && fan.pipe.proxy.fanWrites == 7 && fan.installations == 0, @"no v4 writes on old helper");
+        puts("PASS: independent validated fan lease, stop, protocol mismatch and no implicit authorization");
         TestRunner *callbacks = [TestRunner new];
         __block NSUInteger received = 0;
         [callbacks startAllowingInstallation:NO dataHandler:^(NSData *data) { received++; }

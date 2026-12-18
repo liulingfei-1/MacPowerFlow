@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		7F0000000000000000000001 /* FanBoost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F0000000000000000000011 /* FanBoost.swift */; };
+		7F0000000000000000000002 /* SMC.c in Sources */ = {isa = PBXBuildFile; fileRef = 7F0000000000000000000012 /* SMC.c */; };
+		7F0000000000000000000003 /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 606C7E032F77A8C500F11BF3 /* IOKit.framework */; };
 		606C7E022F77A8C500F11BF3 /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 606C7E032F77A8C500F11BF3 /* IOKit.framework */; };
 		606C7E052F77A8C500F11BF3 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 606C7E062F77A8C500F11BF3 /* Security.framework */; };
 		70A000010000000000000001 /* MacPowerFlowHelperMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70A001050000000000000005 /* MacPowerFlowHelperMain.swift */; };
@@ -52,6 +55,9 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		7F0000000000000000000011 /* FanBoost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FanBoost.swift; sourceTree = "<group>"; };
+		7F0000000000000000000012 /* SMC.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PowerFlow/SMC.c; sourceTree = SOURCE_ROOT; };
+		7F0000000000000000000013 /* Helper-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Helper-Bridging-Header.h"; sourceTree = "<group>"; };
 		606C7DF42F77A8C200F11BF3 /* MacPowerFlow.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacPowerFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		606C7E032F77A8C500F11BF3 /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
 		606C7E062F77A8C500F11BF3 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
@@ -86,6 +92,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				70A000070000000000000007 /* Security.framework in Frameworks */,
+				7F0000000000000000000003 /* IOKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -144,6 +151,9 @@
 			isa = PBXGroup;
 			children = (
 				70A001050000000000000005 /* MacPowerFlowHelperMain.swift */,
+				7F0000000000000000000011 /* FanBoost.swift */,
+				7F0000000000000000000012 /* SMC.c */,
+				7F0000000000000000000013 /* Helper-Bridging-Header.h */,
 			);
 			path = Helper;
 			sourceTree = "<group>";
@@ -285,6 +295,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				70A000010000000000000001 /* MacPowerFlowHelperMain.swift in Sources */,
+				7F0000000000000000000001 /* FanBoost.swift in Sources */,
+				7F0000000000000000000002 /* SMC.c in Sources */,
 				70A000020000000000000002 /* MPFPrivilegedService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -442,7 +454,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -455,7 +467,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.9.1;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-weak-lIOReport",
@@ -481,7 +493,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -494,7 +506,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.9.1;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-weak-lIOReport",
@@ -518,16 +530,16 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.9.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.llf.MacPowerFlow.PrivilegedHelper;
 				PRODUCT_NAME = com.llf.MacPowerFlow.PrivilegedHelper;
 				SKIP_INSTALL = YES;
-				SWIFT_OBJC_BRIDGING_HEADER = Shared/PrivilegedMetricsXPCProtocol.h;
+				SWIFT_OBJC_BRIDGING_HEADER = Helper/Helper-Bridging-Header.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -538,16 +550,16 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.9.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.llf.MacPowerFlow.PrivilegedHelper;
 				PRODUCT_NAME = com.llf.MacPowerFlow.PrivilegedHelper;
 				SKIP_INSTALL = YES;
-				SWIFT_OBJC_BRIDGING_HEADER = Shared/PrivilegedMetricsXPCProtocol.h;
+				SWIFT_OBJC_BRIDGING_HEADER = Helper/Helper-Bridging-Header.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
@@ -558,12 +570,12 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.9.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.llf.MacPowerFlow.PrivilegedInstaller;
 				PRODUCT_NAME = com.llf.MacPowerFlow.PrivilegedInstaller;
 				SKIP_INSTALL = YES;
@@ -577,12 +589,12 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 21;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.9.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.llf.MacPowerFlow.PrivilegedInstaller;
 				PRODUCT_NAME = com.llf.MacPowerFlow.PrivilegedInstaller;
 				SKIP_INSTALL = YES;

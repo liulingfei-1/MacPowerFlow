@@ -10,11 +10,12 @@ final class AppDelegate: NSObject,
     NSPopoverDelegate,
     NSWindowDelegate
 {
-    private let contentWidth: CGFloat = 420
-    private let maximumContentHeight: CGFloat = 660
+    private let contentWidth = OverviewLayout.width
+    private let maximumContentHeight = OverviewLayout.height
     private let model = PowerMonitor()
     private let popover = NSPopover()
     private let contextMenu = NSMenu()
+    private let metricMenu = NSMenu(title: "菜单栏功率")
 
     private var statusItem: NSStatusItem?
     private var previewWindow: NSWindow?
@@ -53,9 +54,21 @@ final class AppDelegate: NSObject,
         configureContextMenu()
         observeModel()
 
-        if isChargingPreview {
+        var fixtureInstalled = false
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--audit-ui"),
+           let profile = ["desktop", "intel", "fanless", "continuous", "manual"].first(where: {
+               ProcessInfo.processInfo.arguments.contains("--preview-" + $0)
+           }) {
+            model.installHardwarePreview(profile)
+            fixtureInstalled = true
+        }
+        #endif
+        if isChargingPreview && !fixtureInstalled {
             model.installChargingPreview()
-        } else {
+            fixtureInstalled = true
+        }
+        if !fixtureInstalled {
             model.startMonitoring(
                 automaticallyStartAdministrator: !isPreviewMode
             )
@@ -71,6 +84,7 @@ final class AppDelegate: NSObject,
             }
             Task { @MainActor in
                 do {
+                    try await verifyPopoverGeometry()
                     let checks = try await model.verifyLifecycleForTesting()
                     checks.forEach { print("PASS: \($0)") }
                     print("PASS: integration complete")
@@ -84,7 +98,7 @@ final class AppDelegate: NSObject,
         if ProcessInfo.processInfo.arguments.contains("--audit-ui") {
             model.setActivityRequested(true)
             model.powerControls.refreshWhenVisible(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 22) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (fixtureInstalled ? 0.4 : 22)) { [weak self] in
                 guard let self,
                       let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--render-directory=") }) else { return }
                 let directory = URL(fileURLWithPath: String(argument.dropFirst("--render-directory=".count)), isDirectory: true)
@@ -93,7 +107,7 @@ final class AppDelegate: NSObject,
                     for scheme in [ColorScheme.dark, .light] {
                         let suffix = scheme == .dark ? "dark" : "light"
                         self.renderAuditView(EnergyFlowView(model: self.model).environment(\.colorScheme, scheme),
-                                             size: NSSize(width: 420, height: 660),
+                                             size: NSSize(width: self.contentWidth, height: self.maximumContentHeight),
                                              to: directory.appendingPathComponent("overview-\(suffix).png"), scheme: scheme)
                         for section in DetailSection.allCases {
                             self.detailNavigation.selection = section
@@ -102,9 +116,13 @@ final class AppDelegate: NSObject,
                                 .environment(\.colorScheme, scheme)
                             self.renderAuditView(view, size: NSSize(width: 980, height: 760),
                                                  to: directory.appendingPathComponent("\(section.rawValue)-\(suffix).png"), scheme: scheme)
+                            if section != .history {
+                                self.renderAuditView(view, size: NSSize(width: 760, height: 560),
+                                                     to: directory.appendingPathComponent("\(section.rawValue)-compact-\(suffix).png"), scheme: scheme)
+                            }
                         }
                     }
-                    print("Rendered current live samples to \(directory.path)")
+                    print("Rendered UI audit to \(directory.path)")
                 } catch { print("Render failed: \(error.localizedDescription)") }
                 NSApp.terminate(nil)
             }
@@ -198,11 +216,50 @@ final class AppDelegate: NSObject,
         model.stopMonitoring()
     }
 
+    #if DEBUG
+    private func verifyPopoverGeometry() async throws {
+        struct Failure: Error { var reason: String }
+        guard let button = statusItem?.button else { throw Failure(reason: "menu item unavailable") }
+        try await Task.sleep(for: .milliseconds(600))
+        let originalMetric = model.menuPower
+        let originalInterval = model.enhancedIntervalSeconds
+        let initialController = popover.contentViewController
+        togglePopover(relativeTo: button)
+        defer {
+            model.menuPower = originalMetric
+            popover.performClose(nil)
+        }
+        try await Task.sleep(for: .milliseconds(240))
+        guard let window = popover.contentViewController?.view.window, popover.isShown else {
+            throw Failure(reason: "popover did not open")
+        }
+        let origin = window.frame
+        let itemFrame = button.frame
+        let values = ["—", "9.9W", "10.0W", "99.9W", "100W", "↓140W", "+9.8W", "−28.7W", "0.0W"]
+        for (index, text) in values.enumerated() {
+            model.menuPower = MenuPowerMetric.allCases[index % MenuPowerMetric.allCases.count]
+            button.image = Self.makeMenuStatusImage(level: index == 0 ? nil : 100,
+                isCharging: index.isMultiple(of: 2), hasBattery: index != 1, loadText: text)
+            try await Task.sleep(for: .milliseconds(85))
+            guard popover.isShown else { throw Failure(reason: "popover dismissed while testing \(text)") }
+            guard popover.contentViewController === initialController else { throw Failure(reason: "controller replaced during \(text)") }
+            guard model.enhancedIntervalSeconds == originalInterval else { throw Failure(reason: "stream cadence changed during \(text)") }
+            guard button.frame == itemFrame else {
+                throw Failure(reason: "menu button changed from \(itemFrame) to \(button.frame) for \(text)")
+            }
+            guard window.frame == origin else {
+                throw Failure(reason: "geometry changed from \(origin) to \(window.frame) for \(text)")
+            }
+        }
+        print("PASS: actual popover fixed at \(origin.size) across \(values.count) readings and three menu metrics")
+    }
+    #endif
+
     private func configurePopover() {
         let contentHeight = preferredContentHeight(on: NSScreen.main)
         popover.delegate = self
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = false
         popover.contentSize = NSSize(
             width: contentWidth,
             height: contentHeight
@@ -213,7 +270,7 @@ final class AppDelegate: NSObject,
     }
 
     private func configureStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: Self.statusCanvas.width + 10)
         guard let button = item.button else { return }
 
         button.image = Self.makeMenuStatusImage(
@@ -238,9 +295,24 @@ final class AppDelegate: NSObject,
 
     private func configureContextMenu() {
         contextMenu.delegate = self
-        let detailItem = NSMenuItem(title: "打开详细窗口", action: #selector(openDetailWindow(_:)), keyEquivalent: "d")
+        let detailItem = NSMenuItem(title: "应用排行与活动…", action: #selector(openDetailWindow(_:)), keyEquivalent: "1")
         detailItem.target = self
         contextMenu.addItem(detailItem)
+        let batteryItem = NSMenuItem(title: "充电与电池…", action: #selector(openBatteryWindow(_:)), keyEquivalent: "3")
+        batteryItem.target = self
+        contextMenu.addItem(batteryItem)
+        let fanItem = NSMenuItem(title: "风扇与散热…", action: #selector(openCoolingWindow(_:)), keyEquivalent: "4")
+        fanItem.target = self
+        contextMenu.addItem(fanItem)
+        let metricItem = NSMenuItem(title: metricMenu.title, action: nil, keyEquivalent: "")
+        metricItem.submenu = metricMenu
+        for metric in MenuPowerMetric.allCases {
+            let option = NSMenuItem(title: metric.title, action: #selector(selectMetric(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = metric.rawValue
+            metricMenu.addItem(option)
+        }
+        contextMenu.addItem(metricItem)
         let settingsItem = NSMenuItem(title: "设置与节能…", action: #selector(openSettingsWindow(_:)), keyEquivalent: ",")
         settingsItem.target = self
         contextMenu.addItem(settingsItem)
@@ -316,31 +388,23 @@ final class AppDelegate: NSObject,
         guard let button = statusItem?.button else { return }
 
         let hasSample = model.lastUpdated != Date.distantPast
-        let batteryText: String
-        let batteryLevel: Int?
-        if !hasSample {
-            batteryText = "--"
-            batteryLevel = nil
-        } else if model.batteryPresent && model.batteryLevel >= 0 {
-            batteryText = "\(min(model.batteryLevel, 100))%"
-            batteryLevel = min(model.batteryLevel, 100)
-        } else {
-            batteryText = "AC"
-            batteryLevel = nil
+        let batteryLevel = hasSample && model.batteryPresent && model.batteryLevel >= 0 ? model.batteryLevel : nil
+        let system = model.systemLoadAvailable ? Self.formatWatts(model.systemLoadWatts) : "—"
+        let input = model.adapterInputWatts.map(Self.formatWatts) ?? "—"
+        let flow = model.signedBatteryWatts.map { value -> String in
+            let sign = abs(value) < 0.05 ? "" : (value > 0 ? "+" : "−")
+            return sign + Self.formatWatts(abs(value))
+        } ?? "—"
+        let loadText: String
+        switch model.displayedMetric {
+        case .system: loadText = system
+        case .adapter: loadText = "↓" + input
+        case .battery: loadText = flow
         }
-        let loadText = model.systemLoadWatts > 0.05
-            ? Self.formatWatts(model.systemLoadWatts)
-            : "--W"
-        let displayedBatteryLevel = isChargingPreview ? 100 : batteryLevel
-        let displayedIsCharging = isChargingPreview || model.isCharging
-        let displayedHasBattery = isChargingPreview
-            || !hasSample
-            || model.batteryPresent
-
         button.image = Self.makeMenuStatusImage(
-            level: displayedBatteryLevel,
-            isCharging: displayedIsCharging,
-            hasBattery: displayedHasBattery,
+            level: batteryLevel,
+            isCharging: model.isCharging,
+            hasBattery: !hasSample || model.batteryPresent,
             loadText: loadText
         )
         // Both pieces are rendered into one image. This avoids AppKit's
@@ -348,46 +412,20 @@ final class AppDelegate: NSObject,
         // green charging state that a template image would flatten.
         button.title = ""
 
-        let source: String
-        if !hasSample {
-            source = "等待首次采样"
-        } else if model.batteryPresent {
-            source = model.isOnAC ? "外接电源" : "电池供电"
-        } else {
-            source = "外接电源"
-        }
-        let batteryState: String
-        if displayedIsCharging {
-            batteryState = model.batteryFlowWatts > 0.02
-                ? "，正在充电 · 充入 \(Self.formatWatts(model.batteryFlowWatts))"
-                : "，正在充电"
-        } else if model.isSupplementingAdapter {
-            batteryState = "，电池正在补电 · 输出 \(Self.formatWatts(model.batteryFlowWatts))"
-        } else if model.isFullyCharged {
-            batteryState = "，已充满"
-        } else if model.batteryPresent && model.isOnAC {
-            batteryState = "，已接电源但未充电"
-        } else if model.batteryPresent {
-            batteryState = model.batteryFlowWatts > 0.02
-                ? "，电池输出 \(Self.formatWatts(model.batteryFlowWatts))"
-                : "，正在使用电池"
-        } else {
-            batteryState = ""
-        }
-        button.toolTip = "\(source)\(batteryState) · 系统负载 \(loadText)"
-        let batteryAccessibility: String
-        if !hasSample {
-            batteryAccessibility = ""
-        } else if model.batteryPresent {
-            batteryAccessibility = "电池 \(batteryText)，"
-        } else {
-            batteryAccessibility = "无内置电池，"
-        }
-        button.setAccessibilityValue(
-            "\(batteryAccessibility)\(source)\(batteryState)，系统负载 \(loadText)"
-        )
+        var values: [String] = []
+        if model.batteryPresent { values.append("电量 \(model.batteryLevelText)") }
+        values.append(model.chargingStatus.title)
+        if model.isOnAC { values.append("输入 \(input)") }
+        values.append("整机 \(system)")
+        if model.batteryPresent { values.append("电池 \(flow)") }
+        let description = hasSample ? values.joined(separator: " · ") : "正在读取电源状态"
+        button.toolTip = description
+        button.setAccessibilityValue(description)
     }
 
+    // Keep the menu-bar anchor stable across 9.9 / 10.0 W, charging signs,
+    // adapter arrows and missing readings. Tighten the font for very wide text.
+    private static let statusCanvas = NSSize(width: 74, height: 16)
     private static func makeMenuStatusImage(
         level: Int?,
         isCharging: Bool,
@@ -399,25 +437,19 @@ final class AppDelegate: NSObject,
             isCharging: isCharging,
             hasBattery: hasBattery
         )
-        let loadLabel = NSAttributedString(
-            string: loadText,
-            attributes: [
-                .font: NSFont.monospacedDigitSystemFont(
-                    ofSize: 12,
-                    weight: .medium
-                ),
+        let size = statusCanvas
+        let labelX = batteryImage.size.width + 1.5
+        let available = size.width - labelX
+        var label = NSAttributedString(string: loadText)
+        for pointSize in stride(from: CGFloat(12), through: 8, by: -0.5) {
+            label = NSAttributedString(string: loadText, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .medium),
                 .foregroundColor: NSColor.labelColor
-            ]
-        )
+            ])
+            if label.size().width <= available { break }
+        }
+        let loadLabel = label
         let labelSize = loadLabel.size()
-        // Start the wattage exactly where the battery canvas ends. There is no
-        // artificial separator, and the battery terminal cannot overlap the
-        // first digit.
-        let labelX = batteryImage.size.width
-        let size = NSSize(
-            width: labelX + ceil(labelSize.width),
-            height: 16
-        )
         let image = NSImage(size: size, flipped: false) { _ in
             batteryImage.draw(
                 in: NSRect(origin: .zero, size: batteryImage.size),
@@ -427,7 +459,7 @@ final class AppDelegate: NSObject,
             )
             loadLabel.draw(
                 at: NSPoint(
-                    x: labelX,
+                    x: labelX + floor((available - labelSize.width) / 2),
                     y: floor((size.height - labelSize.height) / 2)
                 )
             )
@@ -436,7 +468,7 @@ final class AppDelegate: NSObject,
         // The battery is green while charging, so the composite image must
         // retain its own colors instead of being flattened by template tinting.
         image.isTemplate = false
-        image.accessibilityDescription = "电池电量与系统负载"
+        image.accessibilityDescription = "电量与所选功率"
         return image
     }
 
@@ -646,6 +678,14 @@ final class AppDelegate: NSObject,
         }
     }
 
+    @objc private func openCoolingWindow(_ sender: Any?) { showDetails(.cooling) }
+    @objc private func openBatteryWindow(_ sender: Any?) { showDetails(.battery) }
+    @objc private func selectMetric(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let metric = MenuPowerMetric(rawValue: raw) else { return }
+        model.menuPower = metric
+        updateStatusItem()
+    }
     @objc private func openDetailWindow(_ sender: Any?) { showDetails(.activity) }
     @objc private func openSettingsWindow(_ sender: Any?) { showDetails(.settings) }
 
@@ -654,13 +694,14 @@ final class AppDelegate: NSObject,
     private func showDetails(_ section: DetailSection) {
         detailNavigation.selection = section
         if detailWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 660),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "MacPowerFlow"
             window.minSize = NSSize(width: 760, height: 560)
             window.isReleasedWhenClosed = false
             window.delegate = self
+            let restoredFrame = window.setFrameUsingName("MacPowerFlowDetails")
             window.setFrameAutosaveName("MacPowerFlowDetails")
             window.contentViewController = NSHostingController(rootView: AppAppearance { [model, detailNavigation, weak self] in
                 DetailWindowView(model: model, navigation: detailNavigation,
@@ -676,7 +717,7 @@ final class AppDelegate: NSObject,
                         return window.isVisible && !window.isMiniaturized && !NSApp.isHidden
                     })
             })
-            window.center()
+            if !restoredFrame { window.center() }
             detailWindow = window
         }
         model.setPanelVisible(true, surface: "details")
@@ -717,15 +758,11 @@ final class AppDelegate: NSObject,
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            model.refreshNow()
             let contentHeight = preferredContentHeight(on: button.window?.screen)
-            popover.contentSize = NSSize(
-                width: contentWidth,
-                height: contentHeight
-            )
-            popover.contentViewController = NSHostingController(
-                rootView: makeRootView(height: contentHeight)
-            )
+            if popover.contentSize.height != contentHeight {
+                popover.contentSize = NSSize(width: contentWidth, height: contentHeight)
+                popover.contentViewController = NSHostingController(rootView: makeRootView(height: contentHeight))
+            }
             popover.show(
                 relativeTo: button.bounds,
                 of: button,
@@ -921,7 +958,7 @@ final class AppDelegate: NSObject,
         let availableHeight = screen?.visibleFrame.height
             ?? NSScreen.main?.visibleFrame.height
             ?? maximumContentHeight
-        return max(480, min(maximumContentHeight, availableHeight - 48))
+        return min(maximumContentHeight, max(260, availableHeight - 36))
     }
 
     @objc
@@ -941,6 +978,11 @@ final class AppDelegate: NSObject,
     func popoverDidClose(_ notification: Notification) { model.setPanelVisible(false) }
 
     func menuWillOpen(_ menu: NSMenu) {
+        for option in metricMenu.items {
+            guard let raw = option.representedObject as? String, let metric = MenuPowerMetric(rawValue: raw) else { continue }
+            option.isHidden = !model.availableMenuMetrics.contains(metric)
+            option.state = metric == model.displayedMetric ? .on : .off
+        }
         updateLaunchAtLoginItem()
     }
 }

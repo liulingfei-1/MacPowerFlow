@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 struct InsightsView: View {
     @ObservedObject var model: PowerMonitor
-    @State private var expanded: Bool
+    @ViewState private var expanded: Bool
     init(model: PowerMonitor, initiallyExpanded: Bool = false) {
         self.model = model
         _expanded = State(initialValue: initiallyExpanded)
@@ -14,7 +14,7 @@ struct InsightsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if model.isSupplementingAdapter {
-                Label("已接电源，电池正在补电", systemImage: "battery.25")
+                Label("适配器和电池正在共同供电", systemImage: "battery.25")
                     .foregroundStyle(.orange)
             }
             DisclosureGroup("诊断与历史", isExpanded: $expanded) {
@@ -24,7 +24,7 @@ struct InsightsView: View {
                     memory
                     activity
                     HistoryPanel(history: model.history)
-                    AlertPanel(alerts: model.alerts)
+                    AlertPanel(alerts: model.alerts, hasBattery: model.batteryPresent)
                     DiagnosticsPanel(diagnostics: model.diagnostics)
                 }.padding(.top, 12)
             }
@@ -36,48 +36,20 @@ struct InsightsView: View {
     }
 
     var charging: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            title("充电诊断", "powerplug")
-            if let battery = model.latestBattery {
-                row("输入 / 系统", "\(watts(model.isOnAC ? model.adapterInputWatts : nil)) / \(watts(model.systemLoadAvailable ? model.systemLoadWatts : nil))")
-                row("电池流向", model.signedBatteryWatts.map { value in
-                    abs(value) <= 0.2 ? "闲置" : "\(value > 0 ? "充入" : "输出") \(watts(abs(value)))"
-                } ?? "不可用")
-                if let profile = battery.currentPDProfile {
-                    row("协商档位", String(format: "%.1f V × %.2f A · 上限 %.0f W", profile.voltage, profile.current, profile.maximumWatts))
-                }
-                if !battery.pdProfiles.isEmpty {
-                    Text("可用档位：" + battery.pdProfiles.map { String(format: "%.0f V / %.2f A", $0.voltage, $0.current) }.joined(separator: "、"))
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                if let reason = battery.chargerNotChargingReason, reason != 0 { row("不充电原因码", "\(reason)（系统原始码）") }
-                if let reason = battery.chargerSlowChargingReason, reason != 0 { row("慢充原因码", "\(reason)（系统原始码）") }
-                if battery.isOnAC && !model.isCharging && !model.isSupplementingAdapter {
-                    Text("已接电源但未充电可能是满电、优化充电或控制器暂缓；不单凭状态码推断故障。")
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
+        ChargingPanel(model: model)
     }
 
     var quality: some View {
         VStack(alignment: .leading, spacing: 7) {
             title("读数与来源", "waveform.path.ecg")
             row("整机来源", model.powerSourceLabel)
-            if let residual = model.powerBalanceResidual, abs(residual) > 0.25 {
-                row("跨来源平衡差额", String(format: "%+.2f W", residual))
-            }
+            row("跨来源平衡差额", model.powerBalanceResidual.map { String(format: "%+.2f W", $0) } ?? "—")
             row("CPU / GPU 原始值", "\(watts(model.rawCPUWatts)) / \(watts(model.rawGPUWatts))")
             row("能量采样窗口", model.sampleDuration > 0 ? String(format: "%.2f 秒 · %@", model.sampleDuration, model.samplingStatus == "available" ? "有效" : "建立基线") : "建立基线 / 暂不可用")
             row("当前刷新间隔", String(format: "%.0f 秒", model.samplingIntervalSeconds))
-            if let battery = model.latestBattery {
-                row("电源遥测", freshness(battery.telemetryFreshness))
-            }
-            if model.flowWasAdjusted {
-                Text("流图已按整机预算调整宽度和显示值；上方原始读数与导出数据保留原值。")
-                    .foregroundStyle(.orange)
-            }
-            Text("CPU/GPU来自 Apple 能量模型或 powermetrics 估算。不同来源可能不同步；未知显示 —，有效零值保留0。")
+            row("电源遥测", model.latestBattery.map { freshness($0.telemetryFreshness) } ?? "—")
+            row("流图显示", model.flowWasAdjusted ? "已按整机功率调整，导出保留原值" : "原始读数")
+            Text("CPU 和 GPU 功率来自 Apple 能量模型或 powermetrics 估算。不同来源可能不同步。未知值显示为 —，有效零值保留 0。")
                 .foregroundStyle(.secondary)
         }
     }
@@ -95,8 +67,20 @@ struct InsightsView: View {
     }
 
     var activity: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            applications
+            Divider()
+            processes
+        }
+    }
+
+    var applications: some View {
+        ApplicationActivityView(snapshot: model.insights)
+    }
+
+    var processes: some View {
         VStack(alignment: .leading, spacing: 7) {
-            title("耗电原因 · 活动指标", "list.bullet.rectangle")
+            title("进程与系统活动", "list.bullet.rectangle")
             if let insights = model.insights {
                 row("物理网卡 接收 / 发送", "\(rate(insights.network?.readBytesPerSecond)) / \(rate(insights.network?.writeBytesPerSecond))")
                 row("物理磁盘 读取 / 写入", "\(rate(insights.disk?.readBytesPerSecond)) / \(rate(insights.disk?.writeBytesPerSecond))")
@@ -122,7 +106,7 @@ struct InsightsView: View {
                         }
                     }
                 } else { Text("不可用").foregroundStyle(.secondary) }
-                Text("活动指标每10秒更新；进程分别列出，不将CPU时间、GPU时间或网络流量换算成应用瓦数。")
+                Text("这里按进程单独列出活动。CPU 和 GPU 时间用于判断负载。")
                     .foregroundStyle(.secondary)
             } else { Text("正在建立活动基线").foregroundStyle(.secondary) }
         }
@@ -171,12 +155,12 @@ func historyChartPoints(_ points: [PowerHistoryPoint]) -> [HistoryChartPoint] {
 
 struct HistoryPanel: View {
     @ObservedObject var history: PowerHistoryStore
-    @State private var duration: Double = 900
-    @State private var sessionName = "任务"
-    @State private var exportMessage = ""
-    @State private var exporting = false
-    @State private var comparisonA: UUID?
-    @State private var comparisonB: UUID?
+    @ViewState private var duration: Double = 900
+    @ViewState private var sessionName = "任务"
+    @ViewState private var exportMessage = ""
+    @ViewState private var exporting = false
+    @ViewState private var comparisonA: UUID?
+    @ViewState private var comparisonB: UUID?
 
     private var since: Date { (history.points.last?.timestamp ?? Date()).addingTimeInterval(-duration) }
     private var plotted: [HistoryChartPoint] {
@@ -291,18 +275,37 @@ struct HistoryPanel: View {
 
 struct AlertPanel: View {
     @ObservedObject var alerts: PowerAlerts
+    let hasBattery: Bool
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("持续异常时通知", isOn: Binding(get: { alerts.requestedEnabled }, set: { alerts.setEnabled($0) }))
+        VStack(alignment: .leading, spacing: 11) {
+            Label(hasBattery ? "电量与异常提醒" : "异常提醒", systemImage: "bell").font(.headline)
+            if hasBattery {
+                HStack {
+                    Toggle("充到指定电量时提醒", isOn: Binding(get: { alerts.chargeReminderRequested }, set: { alerts.setChargeReminder($0) }))
+                    Spacer()
+                    Picker("目标电量", selection: $alerts.chargeTarget) {
+                        ForEach(Array(stride(from: 50, through: 100, by: 5)), id: \.self) { value in
+                            Text("\(value)%").tag(value)
+                        }
+                    }.frame(maxWidth: 154)
+                }
+                Text("接电后从低于目标充至目标时提醒一次。充电上限由 macOS 管理。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Divider()
+            }
             HStack {
+                Toggle("持续异常时通知", isOn: Binding(get: { alerts.requestedEnabled }, set: { alerts.setEnabled($0) }))
+                Spacer()
                 Text("高功耗阈值")
-                TextField("瓦", value: $alerts.highPowerThreshold, format: .number).frame(width: 60)
+                TextField("瓦", value: $alerts.highPowerThreshold, format: .number).frame(width: 55)
                 Text("W")
             }
-            Text(alerts.status).foregroundStyle(.secondary)
-            Text("连续30秒后提醒，同类提醒间隔10分钟；包括高功耗、高温、低电量和电池补电。")
-                .foregroundStyle(.secondary)
-        }
+            Text(hasBattery ? "包括高功耗、高温、低电量，以及接电时电池持续输出至少 2 W。" : "功耗或温度持续偏高时提醒。")
+                .font(.callout).foregroundStyle(.secondary)
+            if alerts.requestedEnabled || (hasBattery && alerts.chargeReminderRequested) {
+                Text(alerts.status).foregroundStyle(.secondary)
+            }
+        }.toggleStyle(.switch).controlSize(.small)
     }
 }
 
@@ -312,8 +315,10 @@ struct DiagnosticsPanel: View {
         VStack(alignment: .leading, spacing: 5) {
             Label("应用自身诊断", systemImage: "stethoscope")
             Text(diagnostics.summary).foregroundStyle(.secondary)
-            Text("报告仅保存在本机，不上传。系统日报尚未到达时显示等待。")
-                .foregroundStyle(.secondary)
+            if diagnostics.isEnabled {
+                Text("报告仅保存在本机。系统通常每天生成一次报告。")
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

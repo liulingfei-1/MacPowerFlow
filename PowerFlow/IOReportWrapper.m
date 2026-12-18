@@ -1,6 +1,7 @@
 // IOReportWrapper.m
 #import "IOReportWrapper.h"
 #import "SMC.h"
+#import <DriverKit/IOReportTypes.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hidsystem/IOHIDEventSystemClient.h>
 #import <IOKit/hidsystem/IOHIDServiceClient.h>
@@ -163,10 +164,14 @@ static CFArrayRef ioReportChannelArray(CFTypeRef delta) {
     return isCFType(value, CFArrayGetTypeID()) ? (CFArrayRef)value : NULL;
 }
 
-static double monotonicSeconds(void) {
+static double secondsFromTicks(uint64_t ticks) {
     mach_timebase_info_data_t timebase;
     mach_timebase_info(&timebase);
-    return (double)mach_continuous_time() * timebase.numer / timebase.denom / 1e9;
+    return (double)ticks * timebase.numer / timebase.denom / 1e9;
+}
+
+static double monotonicSeconds(void) {
+    return secondsFromTicks(mach_continuous_time());
 }
 
 static IOHIDEventSystemClientRef getHIDClient(void) {
@@ -519,6 +524,103 @@ static BOOL isUsableSampleWindow(double continuousElapsed, double awakeElapsed) 
         && fabs(continuousElapsed - awakeElapsed) < 0.25;
 }
 
+typedef struct {
+    double seconds;
+    double endTime;
+} EnergyWindow;
+
+// The driver's cumulative energy counter can stay frozen for many polls.
+// IOReportElement.timestamp is in mach_absolute_time ticks. Match both absolute
+// samples to the delta's provider/channel before trusting either timestamp.
+static BOOL readSimpleElement(CFDictionaryRef channel, IOReportElement *element) {
+    if (!isCFType(channel, CFDictionaryGetTypeID())) return NO;
+    CFDataRef raw = CFDictionaryGetValue(channel, CFSTR("RawElements"));
+    if (!isCFType(raw, CFDataGetTypeID()) || CFDataGetLength(raw) != sizeof(*element)) return NO;
+    CFDataGetBytes(raw, CFRangeMake(0, sizeof(*element)), (UInt8 *)element);
+    return element->channel_type.report_format == kIOReportFormatSimple;
+}
+
+static EnergyWindow energyWindow(CFDictionaryRef delta, CFArrayRef previous, CFArrayRef current,
+                                 CFIndex index, uint64_t now, double wall, double pollSeconds) {
+    // Keep compatibility with IOReport versions which omit raw element metadata.
+    if (!CFDictionaryContainsKey(delta, CFSTR("RawElements"))) {
+        return (EnergyWindow){pollSeconds, wall};
+    }
+    IOReportElement d, a, b;
+    if (!previous || !current || index >= CFArrayGetCount(previous) || index >= CFArrayGetCount(current)
+        || !readSimpleElement(delta, &d)
+        || !readSimpleElement(CFArrayGetValueAtIndex(previous, index), &a)
+        || !readSimpleElement(CFArrayGetValueAtIndex(current, index), &b)
+        || a.provider_id != d.provider_id || b.provider_id != d.provider_id
+        || a.channel_id != d.channel_id || b.channel_id != d.channel_id
+        || a.timestamp == 0 || b.timestamp <= a.timestamp || b.timestamp > now) {
+        return (EnergyWindow){0};
+    }
+    double elapsed = secondsFromTicks(b.timestamp - a.timestamp);
+    double age = secondsFromTicks(now - b.timestamp);
+    if (elapsed < 0.05 || elapsed > kMaximumSampleGap || age > kMaximumSampleGap) {
+        return (EnergyWindow){0};
+    }
+    return (EnergyWindow){elapsed, wall - age};
+}
+
+// CPU IDs for macOS 27, from macmon (MIT, see THIRD_PARTY_NOTICES.md):
+// https://github.com/vladkens/macmon/blob/6ebbd71c2930f1b9a25a68eaf857dfd134ade606/src/clpc.rs
+// Only accept known driver identities on the OS major they were mapped for.
+static uint64_t clpcCPUIdentifier(NSString *bundle, NSInteger major) {
+    if (major != 27 || ![bundle isKindOfClass:NSString.class]) return 0;
+    NSDictionary *identifiers = @{
+        @"com.apple.driver.AppleT6000CLPCv3": @0x47479059,
+        @"com.apple.driver.AppleT6002CLPC": @0xb501816b,
+        @"com.apple.driver.AppleT6020CLPC": @0xe301cd75,
+        @"com.apple.driver.AppleT6022CLPC": @0x76f5fd21,
+        @"com.apple.driver.AppleT6030CLPC": @0xbe03a01a,
+        @"com.apple.driver.AppleT6031CLPC": @0xd81e0084,
+        @"com.apple.driver.AppleT6032CLPC": @0xf4a21308,
+        @"com.apple.driver.AppleT6041CLPC": @0x263cf1f0,
+        @"com.apple.driver.AppleT6050CLPC": @0xd3ab60bb,
+        @"com.apple.driver.AppleT6050dCLPC": @0x18b3010e,
+        @"com.apple.driver.AppleT8103CLPCv3": @0x2cdd31f2,
+        @"com.apple.driver.AppleT8112CLPC": @0xb5435137,
+        @"com.apple.driver.AppleT8122CLPC": @0x54b51c99,
+        @"com.apple.driver.AppleT8132CLPC": @0x4a854d94,
+        @"com.apple.driver.AppleT8140CLPC": @0x9bf54436,
+        @"com.apple.driver.AppleT8142CLPC": @0x43708744,
+        @"com.apple.driver.AppleT8152CLPC": @0x485d4bfc,
+    };
+    NSNumber *identifier = identifiers[bundle];
+    return identifier ? (16ULL << 32) | identifier.unsignedIntValue : 0;
+}
+
+static NSMutableDictionary *clpcCPUChannel(void) {
+    NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
+    if (major != 27) return nil;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleCLPC"));
+    if (service == IO_OBJECT_NULL) return nil;
+    NSString *bundle = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+        service, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0));
+    uint64_t driverID = 0;
+    kern_return_t status = IORegistryEntryGetRegistryEntryID(service, &driverID);
+    IOObjectRelease(service);
+    uint64_t channelID = clpcCPUIdentifier(bundle, major);
+    if (status != kIOReturnSuccess || !driverID || !channelID) return nil;
+    IOReportChannelType type = {.report_format = kIOReportFormatSimple,
+                                .categories = kIOReportCategoryPower, .nelements = 1};
+    uint64_t packedType = 0;
+    memcpy(&packedType, &type, sizeof(type));
+    return [@{@"DriverID": @(driverID), @"DriverName": @"AppleCLPC",
+              @"IOReportGroupName": @"CLPC", @"IOReportSubGroupName": @"Energy Counters",
+              @"LegendChannel": @[@(channelID), @(packedType), @"CPU Energy"],
+              @"IOReportChannelInfo": @{@"IOReportChannelUnit": @(kIOReportUnit_nJ)}} mutableCopy];
+}
+
+static IOReportSubscriptionRef subscribe(CFMutableDictionaryRef channels) {
+    CFMutableDictionaryRef subsystem = NULL;
+    IOReportSubscriptionRef subscription = IOReportCreateSubscription(NULL, channels, &subsystem, 0, NULL);
+    if (subsystem) CFRelease(subsystem);
+    return subscription;
+}
+
 // Build without a blocking probe. Both bandwidth groups may be subscribed;
 // each sample prefers AMC when it actually supplies counters, otherwise PMP.
 static BOOL ensureSubscription(void) {
@@ -538,9 +640,18 @@ static BOOL ensureSubscription(void) {
         mergeIOReportGroup(gChannels, CFSTR("CPU Stats"));
         mergeIOReportGroup(gChannels, CFSTR("AMC Stats"));
         mergeIOReportGroup(gChannels, CFSTR("PMP"));
-        CFMutableDictionaryRef subsystem = NULL;
-        gSubscription = IOReportCreateSubscription(NULL, gChannels, &subsystem, 0, NULL);
-        if (subsystem != NULL) CFRelease(subsystem);
+        NSArray *baseChannels = (__bridge NSArray *)ioReportChannelArray(gChannels);
+        NSMutableDictionary *cpu = baseChannels.count ? clpcCPUChannel() : nil;
+        if (cpu) {
+            NSMutableArray *selected = [baseChannels mutableCopy];
+            [selected addObject:cpu];
+            CFDictionarySetValue(gChannels, CFSTR("IOReportChannels"), (__bridge CFArrayRef)selected);
+            gSubscription = subscribe(gChannels);
+            if (!gSubscription) {
+                CFDictionarySetValue(gChannels, CFSTR("IOReportChannels"), (__bridge CFArrayRef)baseChannels);
+            }
+        }
+        if (!gSubscription) gSubscription = subscribe(gChannels);
     }
     if (gSubscription == NULL) {
         clearSubscription();
@@ -601,6 +712,7 @@ static void recordSampleFailure(void) {
     if (!ensureSubscription()) return data;
 
     CFDictionaryRef current = IOReportCreateSamples(gSubscription, gChannels, NULL);
+    const uint64_t sampleTicks = mach_absolute_time();
     const double now = monotonicSeconds();
     const double awake = NSProcessInfo.processInfo.systemUptime;
     const double wall = NSDate.date.timeIntervalSince1970;
@@ -617,7 +729,7 @@ static void recordSampleFailure(void) {
     CFDictionaryRef delta = usableWindow
         ? IOReportCreateSamplesDelta(gPreviousSample, current, NULL) : NULL;
     const double startWall = gPreviousWallTime;
-    clearBaseline();
+    CFDictionaryRef previous = gPreviousSample;
     gPreviousSample = current;
     gPreviousTime = now;
     gPreviousAwakeTime = awake;
@@ -625,11 +737,13 @@ static void recordSampleFailure(void) {
     data.sampleStartTime = usableWindow ? startWall : wall;
     data.sampleEndTime = wall;
     if (!usableWindow) {
+        if (previous) CFRelease(previous);
         data.sampleStatus = hadBaseline ? MPFSampleReset : MPFSampleBaseline;
         return data;
     }
     CFArrayRef channels = ioReportChannelArray(delta);
     if (channels == NULL) {
+        CFRelease(previous);
         if (delta != NULL) CFRelease(delta);
         recordSampleFailure();
         return data;
@@ -639,6 +753,8 @@ static void recordSampleFailure(void) {
     data.sampleStatus = MPFSampleAvailable;
     data.hasValidEnergySample = YES;
     BOOL hasInvalidCounter = NO;
+    CFArrayRef previousChannels = ioReportChannelArray(previous);
+    CFArrayRef currentChannels = ioReportChannelArray(current);
 
     // Accumulators for M5+ medium cluster (MCPU0, MCPU1 …)
     double mClusterActiveSum = 0;
@@ -656,6 +772,8 @@ static void recordSampleFailure(void) {
     // Keep aggregate and typed buckets separate to avoid double counting.
     double cpuTotalEnergyW = 0;
     double cpuTypedEnergyW = 0;
+    double clpcCPUWatts = 0;
+    EnergyWindow cpuTotalWindow = {0}, cpuTypedWindow = {0};
 
     CFIndex count = CFArrayGetCount(channels);
     for (CFIndex i = 0; i < count; i++) {
@@ -678,14 +796,26 @@ static void recordSampleFailure(void) {
 
         int64_t value = IOReportSimpleGetIntegerValue(channel, 0);
 
-        if (strcmp(grp, "Energy Model") == 0 || strcmp(grp, "Energy Counters") == 0) {
+        if (strcmp(grp, "CLPC") == 0 && strcmp(chn, "CPU Energy") == 0) {
+            // CLPC supplies on-demand nJ counts without element timestamps.
+            // Ignore empty/stalled or reset optional counters. A fresh model
+            // window can still supply CPU power, including a real idle zero.
+            CFStringRef unit = IOReportChannelGetUnitLabel(channel);
+            if (value > 0 && isCFType(unit, CFStringGetTypeID()) && CFEqual(unit, CFSTR("nJ"))) {
+                double candidate = energyToWatts(value, unit, sampleSeconds);
+                if (candidate < 1000) clpcCPUWatts = candidate;
+            }
+        } else if (strcmp(grp, "Energy Model") == 0 || strcmp(grp, "Energy Counters") == 0) {
             CFStringRef unit = IOReportChannelGetUnitLabel(channel);
             if (value == INT64_MIN) continue; // IOReport unsupported-accessor sentinel
             if (value < 0) { hasInvalidCounter = YES; continue; }
             if (!isCFType(unit, CFStringGetTypeID())
                 || (!CFEqual(unit, CFSTR("mJ")) && !CFEqual(unit, CFSTR("uJ"))
                     && !CFEqual(unit, CFSTR("nJ")))) continue;
-            double watts = energyToWatts(value, unit, sampleSeconds);
+            EnergyWindow window = energyWindow(channel, previousChannels, currentChannels,
+                                               i, sampleTicks, wall, sampleSeconds);
+            if (window.seconds <= 0) continue;
+            double watts = energyToWatts(value, unit, window.seconds);
             BOOL isTypedCPU =
                 strstr(chn, "ECPU Energy") != NULL ||
                 strstr(chn, "PCPU Energy") != NULL ||
@@ -696,12 +826,16 @@ static void recordSampleFailure(void) {
             if (isTypedCPU) {
                 data.powerAvailabilityMask |= MPFPowerCPU;
                 cpuTypedEnergyW += watts;
+                cpuTypedWindow = window;
             } else if (strstr(chn, "CPU Energy") != NULL) {
                 data.powerAvailabilityMask |= MPFPowerCPU;
                 cpuTotalEnergyW += watts;
+                cpuTotalWindow = window;
             } else if (strcmp(chn, "GPU Energy") == 0) {
                 data.powerAvailabilityMask |= MPFPowerGPU;
                 data.gpuPower += watts;
+                data.gpuWindowStart = window.endTime - window.seconds;
+                data.gpuWindowEnd = window.endTime;
             } else if (strncmp(chn, "ANE", 3) == 0) {
                 data.powerAvailabilityMask |= MPFPowerANE;
                 data.anePower += watts;
@@ -893,7 +1027,17 @@ static void recordSampleFailure(void) {
     }
 
     // Post-loop: assign accumulated cluster metrics.
-    data.cpuPower = cpuTotalEnergyW > 0 ? cpuTotalEnergyW : cpuTypedEnergyW;
+    EnergyWindow cpuWindow = cpuTotalWindow.seconds > 0 ? cpuTotalWindow : cpuTypedWindow;
+    data.cpuPower = cpuTotalWindow.seconds > 0 ? cpuTotalEnergyW : cpuTypedEnergyW;
+    data.cpuWindowStart = cpuWindow.endTime - cpuWindow.seconds;
+    data.cpuWindowEnd = cpuWindow.endTime;
+    if (clpcCPUWatts > 0) {
+        data.powerAvailabilityMask |= MPFPowerCPU;
+        data.cpuPower = clpcCPUWatts;
+        data.cpuUsesCLPC = YES;
+        data.cpuWindowStart = startWall;
+        data.cpuWindowEnd = wall;
+    }
     // M5+: MCPU → pCluster (Performance tier), PCPU → sCluster (Super tier).
     // M1-M4: PCPU → pCluster (no mCluster).
     if (mClusterCount > 0) {
@@ -925,6 +1069,7 @@ static void recordSampleFailure(void) {
         // A reset/wrapped counter must not turn into negative or huge watts.
         // Retain this frame only as the next baseline; suppress all energy.
         data.powerAvailabilityMask = 0;
+        data.cpuUsesCLPC = NO;
         data.hasValidEnergySample = NO;
         data.sampleStatus = MPFSampleReset;
         data.cpuPower = data.gpuPower = data.anePower = data.dramPower = 0;
@@ -934,6 +1079,7 @@ static void recordSampleFailure(void) {
     }
 
     data.hasValidEnergySample = data.hasValidEnergySample && data.powerAvailabilityMask != 0;
+    CFRelease(previous);
     CFRelease(delta);
     return data;
 }

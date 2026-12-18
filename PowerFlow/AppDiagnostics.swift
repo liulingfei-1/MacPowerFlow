@@ -1,8 +1,10 @@
 import Foundation
 import Combine
 import CryptoKit
+#if canImport(StateReporting)
 import MetricKit
 import StateReporting
+#endif
 
 /// System-delivered reports about MacPowerFlow itself. No polling or uploads.
 /// An empty report stream is normal: MetricKit chooses when reports arrive.
@@ -34,6 +36,7 @@ final class AppDiagnostics: ObservableObject {
 
     func start() {
         guard !isEnabled else { return }
+        #if canImport(StateReporting)
         guard #available(macOS 27.0, *) else {
             summary = "自诊断需要 macOS 27 或更新版本"
             return
@@ -57,13 +60,18 @@ final class AppDiagnostics: ObservableObject {
                 await self?.storageFailed(generation: currentGeneration)
             }
         }
+        #else
+        summary = "当前构建未包含系统诊断日报"
+        #endif
     }
 
     func stop() {
         generation = UUID()
+        #if canImport(StateReporting)
         if #available(macOS 27.0, *), let currentSession = session as? DiagnosticsSession {
             currentSession.stop()
         }
+        #endif
         session = nil
         isEnabled = false
         summary = "自诊断已停止 · 本地报告已保留"
@@ -72,9 +80,11 @@ final class AppDiagnostics: ObservableObject {
     func updateState(panelVisible: Bool, enhancedSampling: Bool) {
         self.panelVisible = panelVisible
         self.enhancedSampling = enhancedSampling
+        #if canImport(StateReporting)
         if #available(macOS 27.0, *), let currentSession = session as? DiagnosticsSession {
             currentSession.update(panelVisible: panelVisible, enhancedSampling: enhancedSampling)
         }
+        #endif
     }
 
     private func persist(_ record: DiagnosticsRecord, generation currentGeneration: UUID) {
@@ -212,6 +222,7 @@ private actor DiagnosticsReportStore {
     }
 }
 
+#if canImport(StateReporting)
 @available(macOS 27.0, *)
 @MainActor
 private final class DiagnosticsSession {
@@ -325,3 +336,4 @@ private final class DiagnosticsSession {
         return DiagnosticsRecord(kind: "diagnostic", periodStart: report.timeRange.start, periodEnd: report.timeRange.end, entries: states, diagnostic: values.filter { $0.value.isFinite }, diagnosticType: type)
     }
 }
+#endif

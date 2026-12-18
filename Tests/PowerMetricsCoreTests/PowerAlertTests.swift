@@ -2,6 +2,50 @@ import XCTest
 @testable import PowerMetricsCore
 
 final class PowerAlertTests: XCTestCase {
+    func testChargeReminderRequiresARealBelowTargetReadingWhilePluggedIn() {
+        var rule = ChargeReminderRule()
+        for (index, value) in ([nil, -1, 101, 80, 82] as [Int?]).enumerated() {
+            XCTAssertNil(rule.observe(date: Date(timeIntervalSince1970: Double(index * 5)),
+                                      isOnAC: true, batteryLevel: value))
+        }
+        XCTAssertNil(rule.observe(date: Date(timeIntervalSince1970: 25), isOnAC: false, batteryLevel: 75))
+        XCTAssertNil(rule.observe(date: Date(timeIntervalSince1970: 30), isOnAC: true, batteryLevel: 80))
+        XCTAssertNil(rule.observe(date: Date(timeIntervalSince1970: 35), isOnAC: true, batteryLevel: 80))
+    }
+
+    func testChargeReminderDebouncesCrossingsAndRearmsOnlyAfterDisconnect() {
+        var rule = ChargeReminderRule(target: 90)
+        func sample(_ second: Double, _ level: Int?, onAC: Bool = true) -> PowerAlertEvent? {
+            rule.observe(date: Date(timeIntervalSince1970: second), isOnAC: onAC, batteryLevel: level)
+        }
+        XCTAssertNil(sample(0, 89))
+        XCTAssertNil(sample(5, 90))
+        XCTAssertNil(sample(5, 90))
+        XCTAssertNil(sample(10, 89))
+        XCTAssertNil(sample(15, 90))
+        XCTAssertNil(sample(20, nil))
+        XCTAssertNil(sample(25, 90))
+        XCTAssertNil(sample(60, 90))
+        let first = sample(70, 91)
+        XCTAssertEqual(first?.kind, .chargeTarget)
+        XCTAssertEqual(first?.threshold, 90)
+        XCTAssertEqual(first?.observedValue, 91)
+        XCTAssertNil(sample(1000, 88))
+        XCTAssertNil(sample(1005, 90))
+        XCTAssertNil(sample(1010, 91))
+        XCTAssertNil(sample(1015, nil, onAC: false))
+        XCTAssertNil(sample(1020, 0))
+        XCTAssertNil(sample(1025, 90))
+        XCTAssertEqual(sample(1030, 90)?.kind, .chargeTarget)
+    }
+
+    func testChargeTargetClampsAndRoundsToFivePercent() {
+        XCTAssertEqual(ChargeReminderRule(target: .min).target, 50)
+        XCTAssertEqual(ChargeReminderRule(target: 82).target, 80)
+        XCTAssertEqual(ChargeReminderRule(target: 83).target, 85)
+        XCTAssertEqual(ChargeReminderRule(target: .max).target, 100)
+    }
+
     private func observation(
         _ seconds: Double,
         watts: Double? = 60,

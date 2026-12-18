@@ -4,7 +4,7 @@ import Foundation
 ///
 /// The privileged side deliberately exposes no configurable executable path or
 /// command arguments. Every value that controls installation or execution is a
-/// compile-time constant or a validated fixed cadence/power-mode choice.
+/// compile-time constant or a validated fixed cadence, power mode or fan boost.
 enum MPFPrivilegedService {
     static let serviceLabel = "com.llf.MacPowerFlow.PrivilegedHelper"
     static let machServiceName = "com.llf.MacPowerFlow.PrivilegedHelper"
@@ -19,8 +19,8 @@ enum MPFPrivilegedService {
         "com.llf.MacPowerFlow.PrivilegedHelper"
     static let embeddedInstallerExecutableName =
         "com.llf.MacPowerFlow.PrivilegedInstaller"
-    static let protocolVersion = 2
-    static let helperVersion = "1.7.0"
+    static let protocolVersion = 4
+    static let helperVersion = "1.9.1"
     static let retryableSessionBusyMarker = "MPF_RETRY_SESSION_BUSY"
 
     static let installedHelperPath =
@@ -53,9 +53,14 @@ enum MPFPrivilegedService {
         arguments[3] = String(intervalSeconds * 1000)
         return arguments
     }
+    #if arch(x86_64)
+    static let samplers = "cpu_power,thermal"
+    #else
+    static let samplers = "cpu_power,gpu_power,ane_power,thermal"
+    #endif
     static let powermetricsArguments = [
         "--samplers",
-        "cpu_power,gpu_power,ane_power,thermal",
+        samplers,
         "--sample-rate",
         "2000",
         "--sample-count",

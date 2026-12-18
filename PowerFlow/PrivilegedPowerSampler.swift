@@ -84,6 +84,8 @@ final class PrivilegedPowerSampler {
         self.runner = runner
     }
 
+    var needsUpdate: Bool { runner.needsUpdate }
+
     var isRunning: Bool {
         switch state {
         case .authorizing, .running:

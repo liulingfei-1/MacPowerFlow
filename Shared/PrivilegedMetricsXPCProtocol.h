@@ -32,6 +32,21 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setLowPowerModeForSource:(NSInteger)source enabled:(NSInteger)enabled
     reply:(void (^)(BOOL success, BOOL actualEnabled, NSString * _Nullable errorMessage))reply
     NS_SWIFT_NAME(setLowPowerMode(source:enabled:withReply:));
+// v3: only timed presets or (0, 0) to return this connection's fans to the OS.
+// No fan ID, SMC key or raw RPM crosses the privilege boundary. Negative percent
+// means that automatic control could not be verified.
+- (void)setFanBoostPercent:(NSInteger)percent durationSeconds:(NSInteger)seconds
+    reply:(void (^)(BOOL success, NSInteger actualPercent, NSInteger remainingSeconds, NSString * _Nullable message))reply
+    NS_SWIFT_NAME(setFanBoost(percent:durationSeconds:withReply:));
+- (void)queryFanBoostWithReply:
+    (void (^)(BOOL success, NSInteger actualPercent, NSInteger remainingSeconds, NSString * _Nullable message))reply
+    NS_SWIFT_NAME(queryFanBoost(withReply:));
+// v4: -1 seconds means continuous operation with authenticated heartbeats.
+// 70% for 20 seconds is a fixed test preset. Recovery is explicit,
+// only with no live session, and only returns manual modes to automatic.
+- (void)recoverFanAutomaticWithReply:
+    (void (^)(BOOL success, NSInteger actualPercent, NSInteger remainingSeconds, NSString * _Nullable message))reply
+    NS_SWIFT_NAME(recoverFanAutomatic(withReply:));
 - (void)stopSamplingWithReply:
     (void (^)(BOOL stopped, NSString * _Nullable errorMessage))reply
     NS_SWIFT_NAME(stopSampling(withReply:));

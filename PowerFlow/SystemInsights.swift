@@ -14,6 +14,7 @@ nonisolated struct SystemInsightsSnapshot: Sendable, Codable {
     let network: ThroughputInsights?
     let disk: ThroughputInsights?
     let gpuActivityAvailable: Bool
+    var applications: [ApplicationInsight]? = nil
 }
 
 nonisolated enum MemoryPressure: String, Sendable, Codable {
@@ -72,6 +73,9 @@ nonisolated struct InsightsProcessCounter: Sendable {
     let name: String
     let cpuNanoseconds: UInt64
     let residentBytes: UInt64
+    var parentPID: Int32 = 0
+    var ownedByUser = false
+    var energy: ApplicationEnergyCounter? = nil
 }
 
 nonisolated struct InsightsIOCounter: Sendable {
@@ -274,6 +278,10 @@ actor SystemInsightsSampler {
                 )
             }
         }
+        let applications = processes.map {
+            ApplicationActivity.aggregate(roots: ApplicationRoot.running(), current: $0,
+                                          previous: previousProcesses, seconds: elapsed)
+        }
         let cpuRows = rows.map {
             Array($0.sorted {
                 if $0.cpuPercent != $1.cpuPercent {
@@ -299,7 +307,7 @@ actor SystemInsightsSampler {
             disk: disk.map {
                 InsightsDelta.throughput(current: $0, previous: previousDisk, seconds: elapsed)
             },
-            gpuActivityAvailable: gpu != nil
+            gpuActivityAvailable: gpu != nil, applications: applications
         )
         // A failed read clears that source's baseline, so recovery never spans
         // an unknown interval or resurrects an exited PID's old counters.
@@ -432,10 +440,13 @@ actor SystemInsightsSampler {
             // The macOS 27 Apple Silicon read-only smoke test verifies these
             // totals use Mach ticks: convert with the host's real timebase.
             // A single-core calibration catches a mistaken 1:1 assumption.
+            let ownedByUser = info.pbsd.pbi_ruid == getuid() && info.pbsd.pbi_uid == geteuid()
             counters[pid] = InsightsProcessCounter(
                 pid: pid, startSeconds: startSec, startMicroseconds: startUSec,
                 name: name, cpuNanoseconds: cpuNanoseconds,
-                residentBytes: info.ptinfo.pti_resident_size
+                residentBytes: info.ptinfo.pti_resident_size,
+                parentPID: Int32(bitPattern: info.pbsd.pbi_ppid), ownedByUser: ownedByUser,
+                energy: ownedByUser ? ApplicationEnergyCounter.read(pid) : nil
             )
         }
         return counters.isEmpty ? nil : counters

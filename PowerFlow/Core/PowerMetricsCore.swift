@@ -207,7 +207,7 @@ nonisolated enum PowerMetricsCore {
         let battery = telemetryIsUsable ? finiteSignedBatteryPower(telemetryBatteryPowerWatts) : nil
         let pack = finiteSignedBatteryPower(signedPackBatteryWatts)
         if let input, let load, let battery,
-           isOnAC || input <= minimumMeaningfulPowerWatts {
+           isOnAC || (input <= minimumMeaningfulPowerWatts && battery <= 0) {
             let tuple = PowerBalance(adapterInputWatts: input, systemLoadWatts: load,
                                      signedBatteryWatts: battery, source: .powerTelemetry)
             if tuple.isCoherent { return tuple }

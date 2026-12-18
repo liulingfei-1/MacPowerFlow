@@ -33,7 +33,7 @@ static const char * const MPFSystemInstallPath = "/usr/bin/install";
 static NSTimeInterval const MPFConnectionTimeout = 8.0;
 static NSUInteger const MPFMatchingHelperRetryLimit = 15;
 static NSUInteger const MPFSamplingStartRetryLimit = 16;
-static NSInteger const MPFProtocolVersion = 2;
+static NSInteger const MPFProtocolVersion = 4;
 static NSString * const MPFRetryableSessionBusyMarker =
     @"MPF_RETRY_SESSION_BUSY";
 
@@ -53,6 +53,7 @@ static NSString * const MPFRetryableSessionBusyMarker =
     BOOL _workerActive;
     BOOL _stopRequested;
     BOOL _installAttempted;
+    BOOL _needsUpdate;
     BOOL _allowInstallation;
     BOOL _helperWasCompatible;
     NSUInteger _connectionGeneration;
@@ -62,6 +63,9 @@ static NSString * const MPFRetryableSessionBusyMarker =
     NSUInteger _samplingStartRetryCount;
     NSInteger _samplingIntervalSeconds;
     NSXPCConnection *_connection;
+    NSXPCConnection *_fanConnection;
+    MPFFanReply _fanPending;
+    NSUInteger _fanSequence;
     id<MPFPrivilegedMetricsServiceProtocol> _serviceProxy;
     MPFPrivilegedMetricsDataHandler _dataHandler;
     MPFPrivilegedMetricsStateHandler _stateHandler;
@@ -86,12 +90,17 @@ static NSString * const MPFRetryableSessionBusyMarker =
 
 - (void)dealloc {
     [_connection invalidate];
+    [_fanConnection invalidate];
 }
 
 - (MPFPrivilegedMetricsRunnerState)state {
     @synchronized (self) {
         return _state;
     }
+}
+
+- (BOOL)needsUpdate {
+    @synchronized (self) { return _needsUpdate; }
 }
 
 - (BOOL)isRunning {
@@ -114,6 +123,7 @@ static NSString * const MPFRetryableSessionBusyMarker =
         _workerActive = YES;
         _stopRequested = NO;
         _installAttempted = NO;
+        _needsUpdate = NO;
         _allowInstallation = allowInstallation;
         _helperWasCompatible = NO;
         _connectionFailureCount = 0;
@@ -202,6 +212,145 @@ static NSString * const MPFRetryableSessionBusyMarker =
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), self->_workerQueue, ^{
             finish(NO, NO, @"电源设置请求超时，请在系统电池设置中确认实际值。");
+        });
+    });
+}
+
+#pragma mark - Timed fan boost
+
+- (void)setFanBoostPercent:(NSInteger)percent durationSeconds:(NSInteger)seconds completion:(MPFFanReply)reply {
+    if (!((percent == 0 && seconds == 0) || (percent == 70 && seconds == 20) ||
+          ((percent == 70 || percent == 85 || percent == 100) &&
+           (seconds == -1 || seconds == 300 || seconds == 600 || seconds == 900)))) {
+        dispatch_async(dispatch_get_main_queue(), ^{ reply(NO, -1, 0, @"请选择有效的风扇档位和时长。"); });
+        return;
+    }
+    [self requestFanPreset:@(percent) duration:seconds recovery:NO completion:reply];
+}
+
+- (void)queryFanBoostWithCompletion:(MPFFanReply)reply {
+    [self requestFanPreset:nil duration:0 recovery:NO completion:reply];
+}
+
+- (void)recoverFanAutomaticWithCompletion:(MPFFanReply)reply {
+    [self requestFanPreset:nil duration:0 recovery:YES completion:reply];
+}
+
+// All ownership changes and replies are serialized. Disconnecting a lease tells
+// the helper to restore auto even if a write was in flight when the UI closed.
+- (void)disconnectFanControl {
+    dispatch_async(_workerQueue, ^{
+        [self closeFanConnection:@"提速连接已关闭，请核对风扇模式。"];
+    });
+}
+
+- (void)closeFanConnection:(NSString *)reason {
+    NSXPCConnection *connection = _fanConnection;
+    _fanConnection = nil;
+    connection.interruptionHandler = nil;
+    connection.invalidationHandler = nil;
+    [connection invalidate];
+    MPFFanReply pending = _fanPending;
+    _fanPending = nil;
+    ++_fanSequence;
+    if (pending) { dispatch_async(dispatch_get_main_queue(), ^{ pending(NO, -1, 0, reason); }); }
+}
+
+- (NSXPCConnection *)newFanConnection {
+    return [[NSXPCConnection alloc] initWithMachServiceName:MPFHelperMachServiceName
+                                                    options:NSXPCConnectionPrivileged];
+}
+
+- (void)requestFanPreset:(NSNumber *)preset duration:(NSInteger)seconds recovery:(BOOL)recovery completion:(MPFFanReply)completion {
+    dispatch_async(_workerQueue, ^{
+        if (self->_fanPending) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, -1, 0, @"上一项风扇操作尚未完成。"); });
+            return;
+        }
+        self->_fanPending = [completion copy];
+        NSUInteger sequence = ++self->_fanSequence;
+        __weak typeof(self) weakSelf = self;
+        BOOL connecting = self->_fanConnection == nil;
+        if (connecting) {
+            NSError *error = nil;
+            NSString *requirement = [self exactRequirementForBundledHelper:&error];
+            if (!requirement || ![self codeAtURL:[NSURL fileURLWithPath:MPFInstalledHelperPath]
+                                      matchesExactRequirement:requirement] ||
+                ![self installedConfigurationMatchesCurrentClient]) {
+                [self closeFanConnection:@"请先在设置中启用或更新增强服务。"];
+                return;
+            }
+            NSXPCConnection *connection = [self newFanConnection];
+            self->_fanConnection = connection;
+            connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(MPFPrivilegedMetricsServiceProtocol)];
+            __weak NSXPCConnection *expected = connection;
+            void (^lost)(void) = ^{
+                typeof(self) strongSelf = weakSelf;
+                if (!strongSelf) { return; }
+                dispatch_async(strongSelf->_workerQueue, ^{
+                    if (expected && expected == strongSelf->_fanConnection) {
+                        [strongSelf closeFanConnection:@"风扇服务连接已中断，请核对风扇模式。"];
+                    }
+                });
+            };
+            connection.interruptionHandler = lost;
+            connection.invalidationHandler = lost;
+            @try { [connection setCodeSigningRequirement:requirement]; }
+            @catch (NSException *exception) {
+                [self closeFanConnection:@"无法验证风扇服务签名。"];
+                return;
+            }
+            [connection activate];
+        }
+        void (^fail)(NSString *) = ^(NSString *message) {
+            typeof(self) client = weakSelf;
+            if (!client) { return; }
+            dispatch_async(client->_workerQueue, ^{
+                if (sequence == client->_fanSequence && client->_fanPending) {
+                    [client closeFanConnection:message];
+                }
+            });
+        };
+        id<MPFPrivilegedMetricsServiceProtocol> proxy =
+            [self->_fanConnection remoteObjectProxyWithErrorHandler:^(NSError *error) {
+                fail(@"风扇服务不可用，请核对风扇模式。");
+            }];
+        MPFFanReply result = ^(BOOL success, NSInteger percent, NSInteger remaining, NSString *message) {
+            typeof(self) client = weakSelf;
+            if (!client) { return; }
+            dispatch_async(client->_workerQueue, ^{
+                if (sequence != client->_fanSequence || !client->_fanPending) { return; }
+                MPFFanReply reply = client->_fanPending;
+                client->_fanPending = nil;
+                if (percent == 0 || (percent < 0 && !success)) {
+                    [client closeFanConnection:@"提速已结束。"];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{ reply(success, percent, remaining, message); });
+            });
+        };
+        void (^send)(void) = ^{
+            if (recovery) {
+                [proxy recoverFanAutomaticWithReply:result];
+            } else if (preset) {
+                [proxy setFanBoostPercent:preset.integerValue durationSeconds:seconds reply:result];
+            } else {
+                [proxy queryFanBoostWithReply:result];
+            }
+        };
+        if (connecting) {
+            [proxy protocolVersionWithReply:^(NSInteger version) {
+                typeof(self) client = weakSelf;
+                if (!client) { return; }
+                dispatch_async(client->_workerQueue, ^{
+                    if (sequence != client->_fanSequence || !client->_fanPending) { return; }
+                    if (version != MPFProtocolVersion) {
+                        [client closeFanConnection:@"增强服务版本需要更新。"];
+                    } else { send(); }
+                });
+            }];
+        } else { send(); }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), self->_workerQueue, ^{
+            fail(@"风扇服务超时，已关闭提速连接。请核对风扇模式。");
         });
     });
 }
@@ -349,6 +498,7 @@ static NSString * const MPFRetryableSessionBusyMarker =
         return;
     }
     if (version != MPFProtocolVersion) {
+        @synchronized (self) { _needsUpdate = YES; }
         [self finishFailed:@"已安装的增强服务版本需要更新，当前使用标准采样。请主动选择“启用或更新增强采样…”授权一次。"];
         return;
     }
@@ -556,6 +706,7 @@ static NSString * const MPFRetryableSessionBusyMarker =
         return;
     }
 
+    @synchronized (self) { _needsUpdate = YES; }
     if (!_allowInstallation) {
         [self finishFailed:@"增强服务需要安装或更新，当前使用标准采样。请从右键菜单选择“启用或更新增强采样…”完成一次授权。"];
         return;
@@ -574,6 +725,7 @@ static NSString * const MPFRetryableSessionBusyMarker =
     }
 
     _connectionFailureCount = 0;
+    @synchronized (self) { _needsUpdate = NO; }
     [self scheduleConnectionRetryAfter:0.5];
 }
 
@@ -1056,27 +1208,36 @@ static NSString * const MPFRetryableSessionBusyMarker =
         return nil;
     }
 
-    CFDictionaryRef signingInformation = NULL;
-    status = SecCodeCopySigningInformation(
-        staticCode,
-        kSecCSDefaultFlags,
-        &signingInformation
-    );
     CFRelease(staticCode);
-    if (status != errSecSuccess || signingInformation == NULL) {
-        if (error != NULL) {
-            *error = [self securityErrorWithStatus:status
-                operation:[NSString stringWithFormat:
-                    @"无法读取%@签名哈希", operation]];
+
+    // Universal tools have a different cdhash per Mach-O slice. Require the
+    // exact set of bundled identities when checking all slices of a staged or
+    // installed tool. The running client continues to use its single cdhash.
+    NSMutableArray<NSString *> *identities = [NSMutableArray array];
+    for (NSString *architecture in @[@"arm64", @"x86_64"]) {
+        NSDictionary *attributes = @{(__bridge NSString *)kSecCodeAttributeArchitecture: architecture};
+        SecStaticCodeRef slice = NULL;
+        status = SecStaticCodeCreateWithPathAndAttributes((__bridge CFURLRef)codeURL,
+            kSecCSDefaultFlags, (__bridge CFDictionaryRef)attributes, &slice);
+        if (status != errSecSuccess || !slice) { continue; }
+        CFDictionaryRef signingInformation = NULL;
+        status = SecCodeCopySigningInformation(slice, kSecCSDefaultFlags, &signingInformation);
+        CFRelease(slice);
+        if (status != errSecSuccess || !signingInformation) {
+            if (error) { *error = [self securityErrorWithStatus:status operation:operation]; }
+            return nil;
         }
+        NSString *identity = [self exactRequirementFromSigningInformation:CFBridgingRelease(signingInformation)
+            expectedIdentifier:expectedIdentifier operation:operation error:error];
+        if (!identity) { return nil; }
+        [identities addObject:identity];
+    }
+    if (identities.count == 0) {
+        if (error) { *error = [self securityErrorWithStatus:errSecCSBadObjectFormat operation:operation]; }
         return nil;
     }
-
-    NSDictionary *information = CFBridgingRelease(signingInformation);
-    return [self exactRequirementFromSigningInformation:information
-                                    expectedIdentifier:expectedIdentifier
-                                             operation:operation
-                                                 error:error];
+    if (identities.count == 1) { return identities.firstObject; }
+    return [NSString stringWithFormat:@"(%@)", [identities componentsJoinedByString:@") or ("]];
 }
 
 - (nullable NSString *)exactRequirementFromSigningInformation:

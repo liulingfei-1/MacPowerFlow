@@ -39,17 +39,46 @@ nonisolated enum AdministratorSamplingState: Sendable, Equatable {
     case failed
 }
 
+nonisolated enum MenuPowerMetric: String, CaseIterable, Sendable {
+    case system, adapter, battery
+    var title: String {
+        switch self {
+        case .system: "整机功耗"
+        case .adapter: "适配器输入"
+        case .battery: "电池净功率"
+        }
+    }
+}
+
 /// Read-only power and thermal model used by the menu-bar UI.
 ///
 /// The HardwareSampler actor serializes AppleSMC / IOReport reads away from the
 /// UI thread. This object only publishes completed Sendable snapshots.
 @MainActor
 final class PowerMonitor: ObservableObject {
+    private let preferences: UserDefaults
+    @Published var menuPower: MenuPowerMetric {
+        didSet { preferences.set(menuPower.rawValue, forKey: "menuPower") }
+    }
+    var availableMenuMetrics: [MenuPowerMetric] {
+        latestBattery == nil || batteryPresent ? MenuPowerMetric.allCases : [.system, .adapter]
+    }
+    var compactChipName: String {
+        guard chipName.hasPrefix("Intel") else { return chipName }
+        let cleaned = chipName.replacingOccurrences(of: "(R)", with: "")
+            .replacingOccurrences(of: "(TM)", with: "")
+        return cleaned.components(separatedBy: " CPU").first?.trimmingCharacters(in: .whitespaces) ?? cleaned
+    }
+    var displayedMetric: MenuPowerMetric {
+        availableMenuMetrics.contains(menuPower) ? menuPower : .system
+    }
     let history: PowerHistoryStore
-    let diagnostics = AppDiagnostics()
+    let diagnostics: AppDiagnostics
     let alerts: PowerAlerts
     let energyInsights: EnergyInsightsStore
     let powerControls = PowerControls()
+    let fanControl = FanControl()
+    private(set) var recentTemperatures = [ThermalReading]()
     @Published private(set) var fans: [FanSnapshot]?
     @Published private(set) var lowPowerControlMessage = ""
     @Published private(set) var lowPowerControlBusy = false
@@ -79,6 +108,8 @@ final class PowerMonitor: ObservableObject {
     private var nextEnhancedRetry = Date.distantPast
     private var enhancedRetryCount = 0
     private var automaticEnhancedSampling = true
+    private var localTimerInterval: Double = 0
+    @Published private(set) var enhancedNeedsUpdate = false
 
     var rawCPUWatts: Double? {
         if administratorSampleIsFresh && administratorCPUHasValue { return administratorCPUPowerWatts }
@@ -88,7 +119,22 @@ final class PowerMonitor: ObservableObject {
         if administratorSampleIsFresh && administratorGPUHasValue { return administratorGPUPowerWatts }
         return powerAvailability.contains("gpu") ? gpuPowerWatts : nil
     }
-    var isSupplementingAdapter: Bool { isOnAC && adapterInputWatts > 0.2 && (signedBatteryWatts ?? 0) < -0.2 }
+    private(set) var chargingTracker = ChargingTracker()
+    var chargingStatus: ChargingStatus {
+        ChargingStatus.resolve(present: batteryPresent, onAC: isOnAC, full: isFullyCharged,
+                               input: adapterInputWatts, signed: signedBatteryWatts)
+    }
+    var isSupplementingAdapter: Bool { chargingStatus == .assisting }
+    var adapterLimit: Double? {
+        guard isOnAC else { return nil }
+        if let profile = latestBattery?.currentPDProfile { return profile.maximumWatts }
+        if adapterRatedWatts > 0 { return adapterRatedWatts }
+        return nil
+    }
+    var batteryLevelText: String {
+        guard batteryPresent else { return "AC" }
+        return batteryLevel >= 0 ? "\(batteryLevel)%" : "—"
+    }
     var flowWasAdjusted: Bool {
         abs((rawCPUWatts ?? 0) - effectiveCPUPowerWatts) > 0.1 ||
         abs((rawGPUWatts ?? 0) - effectiveGPUPowerWatts) > 0.1 ||
@@ -104,7 +150,9 @@ final class PowerMonitor: ObservableObject {
         if panelVisible != visible { panelVisible = visible }
         diagnostics.updateState(panelVisible: visible, enhancedSampling: administratorSampleIsFresh)
         synchronizeSamplingInterval()
-        if value { refreshNow() }
+        // Reuse a fresh sample when reopening. Rapid clicks must not produce
+        // very short integration windows or reset the IOReport baseline.
+        if value && Date().timeIntervalSince(lastUpdated) >= 1.5 { refreshNow() }
     }
 
     func setActivityRequested(_ value: Bool) {
@@ -112,7 +160,7 @@ final class PowerMonitor: ObservableObject {
         activityRequested = value
         if value { initialActivitySamples = 0 }
         lastProcessRefresh = .distantPast
-        if value { refreshNow() }
+        if value, isSampling, !suspended { scheduleProcessRefreshIfNeeded() }
     }
 
     var processDataReady: Bool {
@@ -125,14 +173,17 @@ final class PowerMonitor: ObservableObject {
     var enhancedIntervalSeconds: Int { privilegedPowerSampler.samplingIntervalSeconds }
 
     private func synchronizeSamplingInterval() {
-        let interval = Int(samplingIntervalSeconds)
-        guard interval != privilegedPowerSampler.samplingIntervalSeconds else { return }
+        if localTimerInterval != samplingIntervalSeconds, isSampling, !suspended {
+            restartMonitoringTimer()
+        }
+        // Opening a surface only speeds up local sensors. powermetrics must
+        // restart for a new interval, so leave its stream intact across clicks.
+        let streamInterval = history.activeSession != nil ? 2 : (lowPowerModeEnabled ? 10 : 5)
+        guard streamInterval != privilegedPowerSampler.samplingIntervalSeconds else { return }
         administratorLastUpdated = .distantPast
         administratorSampleCount = 0
         administratorWindowStart = nil
-        history.breakContinuity()
-        _ = privilegedPowerSampler.setSamplingInterval(seconds: interval)
-        if isSampling && !suspended { restartMonitoringTimer() }
+        _ = privilegedPowerSampler.setSamplingInterval(seconds: streamInterval)
     }
 
     func setLowPowerMode(source: LowPowerModeSource, enabled: Bool) {
@@ -171,6 +222,9 @@ final class PowerMonitor: ObservableObject {
                 guard let self else { return }
                 self.lifecycleGeneration = UUID()
                 self.suspended = true
+                self.fanControl.endSession()
+                self.recentTemperatures.removeAll(keepingCapacity: true)
+                self.chargingTracker.disconnect()
                 self.monitoringTask?.cancel()
                 self.monitoringTask = nil
                 // Read only the battery at the sleep boundary; a cached UI sample
@@ -249,7 +303,7 @@ final class PowerMonitor: ObservableObject {
     @Published private(set) var systemInputVoltage = 0.0
     @Published private(set) var systemInputCurrent = 0.0
     @Published private(set) var adapterName = ""
-    @Published private(set) var adapterInputWatts = 0.0
+    @Published private(set) var adapterInputWatts: Double?
     @Published private(set) var systemLoadWatts = 0.0
     @Published private(set) var systemLoadIsEstimated = false
     @Published private(set) var adapterEfficiencyLossWatts = 0.0
@@ -357,9 +411,13 @@ final class PowerMonitor: ObservableObject {
         // two app processes never overwrite the user's running history.
         let directory = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--data-directory=") }
             .map { URL(fileURLWithPath: String($0.dropFirst("--data-directory=".count)), isDirectory: true) }
+        diagnostics = AppDiagnostics(directory: directory?.appendingPathComponent("Diagnostics", isDirectory: true))
         history = PowerHistoryStore(fileURL: directory?.appendingPathComponent("power-history-v1.json"))
         energyInsights = EnergyInsightsStore(fileURL: directory?.appendingPathComponent("energy-insights-v1.json"))
-        alerts = PowerAlerts(preferences: directory == nil ? .standard : UserDefaults(suiteName: "com.llf.MacPowerFlow.preview")!)
+        let defaults: UserDefaults = directory == nil ? .standard : UserDefaults(suiteName: "com.llf.MacPowerFlow.preview")!
+        preferences = defaults
+        menuPower = MenuPowerMetric(rawValue: defaults.string(forKey: "menuPower") ?? "") ?? .system
+        alerts = PowerAlerts(preferences: defaults)
         chipName = Self.sysctlString("machdep.cpu.brand_string")
         if chipName.isEmpty {
             chipName = Self.sysctlString("hw.model")
@@ -411,6 +469,7 @@ final class PowerMonitor: ObservableObject {
     private func restartMonitoringTimer() {
         monitoringTask?.cancel()
         guard isSampling, !suspended else { monitoringTask = nil; return }
+        localTimerInterval = samplingIntervalSeconds
         monitoringTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do {
@@ -445,6 +504,8 @@ final class PowerMonitor: ObservableObject {
         history.breakContinuity()
         history.flush()
         energyInsights.flush()
+        chargingTracker.disconnect()
+        fanControl.endSession()
         diagnostics.stop()
         privilegedPowerSampler.stop()
 
@@ -467,7 +528,8 @@ final class PowerMonitor: ObservableObject {
         isFullyCharged = false
         isOnAC = true
         batteryTempC = 32.8
-        batteryTimeText = "1 小时 08 分钟"
+        batteryTimeText = "1 小时 8 分钟"
+        signedBatteryWatts = 18.4
         batteryFlowWatts = 18.4
         batteryVoltage = 12.42
         batteryCurrent = 1.48
@@ -497,9 +559,80 @@ final class PowerMonitor: ObservableObject {
         cpuDieHotspotC = 58
         gpuTempC = 49
         gpuFrequencyMHz = 1_020
+        powerAvailability = ["cpu", "gpu", "display"]
         lastUpdated = Date()
+        var preview = BatterySnapshot()
+        preview.isPresent = true
+        preview.isOnAC = true
+        preview.level = 62
+        preview.isCharging = true
+        preview.timeToFullMinutes = 68
+        preview.pdProfiles = [USBPowerDeliveryProfile(index: 0, voltage: 20, current: 5)]
+        preview.currentPDProfileIndex = 0
+        preview.reportedCycleCount = 256
+        latestBattery = preview
+        for index in 0...90 {
+            let seconds = Double(index - 90) * 10
+            let watts = index == 90 ? 18.4 : 20 + 4 * sin(Double(index) / 6) + 2 * sin(Double(index) / 2)
+            chargingTracker.observe(date: lastUpdated.addingTimeInterval(seconds), onAC: true,
+                                    level: 54 + index * 8 / 90, watts: watts, source: .telemetry)
+        }
         isSampling = false
     }
+
+    #if DEBUG
+    /// Isolated UI audit for a desktop with several fans, a fanless notebook
+    /// and an Intel notebook without the Apple CPU power channels.
+    func installHardwarePreview(_ profile: String) {
+        if profile == "continuous" || profile == "manual" {
+            installChargingPreview()
+            let running = profile == "continuous"
+            chipName = "Apple M1 Pro"
+            fans = [FanSnapshot(id: 0, currentRPM: running ? 4040 : 2312, minimumRPM: 1200, maximumRPM: 5779,
+                                targetRPM: running ? 4045 : 2317, mode: 1, modeKey: "F0Md", status: .available),
+                    FanSnapshot(id: 1, currentRPM: running ? 4360 : 2502, minimumRPM: 1200, maximumRPM: 6241,
+                                targetRPM: running ? 4368 : 2502, mode: running ? 1 : 0, modeKey: "F1Md", status: .available)]
+            administratorSamplingState = .active
+            if running { fanControl.previewContinuous() }
+            return
+        }
+        if profile == "fanless" {
+            installChargingPreview()
+            chipName = "Apple M2"
+            fans = []
+            return
+        }
+        if profile == "intel" {
+            installChargingPreview()
+            chipName = "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz"
+            powerAvailability = []
+            cpuPowerWatts = 0
+            gpuPowerWatts = 0
+            displayPowerWatts = 0
+            gpuTempC = 0
+            fans = [FanSnapshot(id: 0, currentRPM: 2205, minimumRPM: 2000, maximumRPM: 5900,
+                                targetRPM: nil, mode: nil, modeKey: nil, status: .available)]
+            return
+        }
+        chipName = "Apple M2 Ultra"
+        let desktop = BatterySnapshot()
+        updateBattery(from: desktop, smc: [:])
+        systemLoadAvailable = true
+        systemLoadWatts = 56.3
+        cpuTempC = 48
+        gpuTempC = 42
+        cpuPowerWatts = 22.2
+        gpuPowerWatts = 15.1
+        powerAvailability = ["cpu", "gpu"]
+        fans = (0..<4).map { index in
+            FanSnapshot(id: index, currentRPM: Double(1200 + index * 60),
+                        minimumRPM: 1000, maximumRPM: 3200, targetRPM: 1200,
+                        mode: 0, modeKey: nil, status: .available)
+        }
+        lastUpdated = Date()
+        assert(!batteryPresent && isOnAC && !availableMenuMetrics.contains(.battery))
+    }
+    #endif
 
     // MARK: - Administrator sampling
 
@@ -517,6 +650,7 @@ final class PowerMonitor: ObservableObject {
                     if let previous = monitor.observedExternalPower, previous != battery.isOnAC {
                         monitor.energyInsights.notePowerSourceChange()
                     }
+                    if !battery.isOnAC { monitor.chargingTracker.disconnect() }
                     monitor.observedExternalPower = battery.isOnAC
                     monitor.refreshNow()
                 }
@@ -692,7 +826,11 @@ final class PowerMonitor: ObservableObject {
     }
 
     func startAdministratorSampling(allowInstallation: Bool = false) {
-        if allowInstallation { enhancedRetryCount = 0; nextEnhancedRetry = Date().addingTimeInterval(60) }
+        if allowInstallation {
+            enhancedRetryCount = 0
+            enhancedNeedsUpdate = false
+            nextEnhancedRetry = Date().addingTimeInterval(60)
+        } else if enhancedNeedsUpdate { return }
         guard !privilegedPowerSampler.isRunning,
               privilegedPowerSampler.state != .stopping else { return }
         administratorStartupWatchdogTask?.cancel()
@@ -799,6 +937,7 @@ final class PowerMonitor: ObservableObject {
         case .stopping:
             administratorSamplingState = .stopping
         case let .failed(message):
+            enhancedNeedsUpdate = privilegedPowerSampler.needsUpdate
             administratorTerminalError = message
             administratorErrorMessage = message
             administratorSamplingState = .failed
@@ -879,9 +1018,15 @@ final class PowerMonitor: ObservableObject {
         scheduleProcessRefreshIfNeeded()
 
         lastUpdated = Date()
+        let reading = ThermalReading(time: lastUpdated, cpu: cpuTempC, gpu: gpuTempC, battery: batteryTempC)
+        if lastUpdated.timeIntervalSince(recentTemperatures.last?.time ?? .distantPast) >= 1 {
+            recentTemperatures.removeAll { lastUpdated.timeIntervalSince($0.time) > 300 }
+            recentTemperatures.append(reading)
+        }
         if snapshot.processor.sampleStatus == "reset" || snapshot.processor.sampleStatus == "baseline" {
             history.breakContinuity()
         }
+        let cpuModel = snapshot.processor.cpuUsesCLPC ? "IOReport CLPC" : "IOReport energy model"
         history.record(PowerHistoryPoint(
             timestamp: lastUpdated, windowStart: lastUpdated, windowEnd: lastUpdated,
             systemWatts: systemLoadAvailable ? systemLoadWatts : nil,
@@ -889,17 +1034,17 @@ final class PowerMonitor: ObservableObject {
             signedBatteryWatts: signedBatteryWatts,
             source: powerSourceLabel,
             quality: systemHistoryQuality,
-            cpuWindowStart: administratorSampleIsFresh && administratorCPUHasValue ? administratorWindowStart : (snapshot.processor.powerAvailability.contains("cpu") ? Date(timeIntervalSince1970: snapshot.processor.samplingWindowStart) : nil),
-            cpuWindowEnd: administratorSampleIsFresh && administratorCPUHasValue ? administratorLastUpdated : (snapshot.processor.powerAvailability.contains("cpu") ? Date(timeIntervalSince1970: snapshot.processor.samplingWindowEnd) : nil),
-            gpuWindowStart: administratorSampleIsFresh && administratorGPUHasValue ? administratorWindowStart : (snapshot.processor.powerAvailability.contains("gpu") ? Date(timeIntervalSince1970: snapshot.processor.samplingWindowStart) : nil),
-            gpuWindowEnd: administratorSampleIsFresh && administratorGPUHasValue ? administratorLastUpdated : (snapshot.processor.powerAvailability.contains("gpu") ? Date(timeIntervalSince1970: snapshot.processor.samplingWindowEnd) : nil),
-            cpuSource: rawCPUWatts == nil ? nil : (administratorSampleIsFresh && administratorCPUHasValue ? "powermetrics" : (snapshot.processor.powerAvailability.contains("cpu") ? "IOReport energy model" : "SMC")),
+            cpuWindowStart: administratorSampleIsFresh && administratorCPUHasValue ? administratorWindowStart : (snapshot.processor.powerAvailability.contains("cpu") ? Date(timeIntervalSince1970: snapshot.processor.cpuWindowStart) : nil),
+            cpuWindowEnd: administratorSampleIsFresh && administratorCPUHasValue ? administratorLastUpdated : (snapshot.processor.powerAvailability.contains("cpu") ? Date(timeIntervalSince1970: snapshot.processor.cpuWindowEnd) : nil),
+            gpuWindowStart: administratorSampleIsFresh && administratorGPUHasValue ? administratorWindowStart : (snapshot.processor.powerAvailability.contains("gpu") ? Date(timeIntervalSince1970: snapshot.processor.gpuWindowStart) : nil),
+            gpuWindowEnd: administratorSampleIsFresh && administratorGPUHasValue ? administratorLastUpdated : (snapshot.processor.powerAvailability.contains("gpu") ? Date(timeIntervalSince1970: snapshot.processor.gpuWindowEnd) : nil),
+            cpuSource: rawCPUWatts == nil ? nil : (administratorSampleIsFresh && administratorCPUHasValue ? "powermetrics" : (snapshot.processor.powerAvailability.contains("cpu") ? cpuModel : "SMC")),
             gpuSource: rawGPUWatts == nil ? nil : (administratorSampleIsFresh && administratorGPUHasValue ? "powermetrics" : (snapshot.processor.powerAvailability.contains("gpu") ? "IOReport energy model" : "SMC")),
             cpuQuality: rawCPUWatts == nil ? .unavailable : .estimated,
             gpuQuality: rawGPUWatts == nil ? .unavailable : .estimated
         ))
         alerts.observe(date: lastUpdated, isOnAC: isOnAC,
-                       batteryLevel: batteryPresent ? batteryLevel : nil,
+                       batteryLevel: batteryPresent && batteryLevel >= 0 ? batteryLevel : nil,
                        signedBatteryWatts: signedBatteryWatts,
                        systemWatts: systemLoadAvailable ? systemLoadWatts : nil,
                        thermalState: ProcessInfo.processInfo.thermalState)
@@ -907,7 +1052,7 @@ final class PowerMonitor: ObservableObject {
         if automaticEnhancedSampling && administratorSamplingState == .active && Date().timeIntervalSince(administratorLastUpdated) > 30 {
             privilegedPowerSampler.stop(withError: "增强数据超过30秒未更新，将静默重试。")
         }
-        if automaticEnhancedSampling && (administratorSamplingState == .failed || administratorSamplingState == .inactive) {
+        if automaticEnhancedSampling && !enhancedNeedsUpdate && (administratorSamplingState == .failed || administratorSamplingState == .inactive) {
             if enhancedRetryCount < 3 && Date() >= nextEnhancedRetry {
                 enhancedRetryCount += 1
                 nextEnhancedRetry = Date().addingTimeInterval(60 * Double(enhancedRetryCount))
@@ -927,7 +1072,7 @@ final class PowerMonitor: ObservableObject {
         }
         observedExternalPower = snapshot.isOnAC
         batteryPresent = snapshot.isPresent
-        batteryLevel = snapshot.isPresent ? snapshot.level : -1
+        batteryLevel = snapshot.isPresent ? (snapshot.level ?? -1) : -1
         latestBattery = snapshot
         isCharging = snapshot.isCharging
         isFullyCharged = snapshot.isFullyCharged
@@ -945,15 +1090,15 @@ final class PowerMonitor: ObservableObject {
         healthIsEstimated = snapshot.healthPercent > 0
         fullCapacityMAh = snapshot.fullCapacityMAh
         designCapacityMAh = snapshot.designCapacityMAh
-        if snapshot.currentCapacityMAh > 0 {
-            currentCapacityMAh = snapshot.currentCapacityMAh
+        if let raw = snapshot.reportedCurrentCapacityMAh {
+            currentCapacityMAh = raw
             capacityIsEstimated = false
-        } else if fullCapacityMAh > 0, snapshot.level >= 0 {
+        } else if fullCapacityMAh > 0, let level = snapshot.level {
             // Newer AppleSmartBattery registries can hide RemainingCapacity one
             // level below the service selected by BatteryReader. Preserve a
             // useful display value until that optional raw field is available.
             currentCapacityMAh = Int(
-                (Double(fullCapacityMAh) * Double(min(snapshot.level, 100)) / 100)
+                (Double(fullCapacityMAh) * Double(min(level, 100)) / 100)
                     .rounded()
             )
             capacityIsEstimated = true
@@ -1034,7 +1179,7 @@ final class PowerMonitor: ObservableObject {
         if let temperature = validTemperature(data.cpuTemp) {
             cpuTempC = temperature
         } else if let temperature = validTemperature(smcTemperature(
-            smc, "TCMz", "Tp0P", "Tp1P", "Te0P", "Te1P"
+            smc, "TCMz", "Tp0P", "Tp1P", "Te0P", "Te1P", "TC0P", "TC0D", "TC0E", "TC0F"
         )) {
             cpuTempC = temperature
         }
@@ -1047,7 +1192,7 @@ final class PowerMonitor: ObservableObject {
         if let temperature = validTemperature(data.gpuTemp) {
             gpuTempC = temperature
         } else if let temperature = validTemperature(smcTemperature(
-            smc, "Tg0P", "Tg1P", "Tg0D", "TG0D"
+            smc, "Tg0P", "Tg1P", "Tg0D", "TG0D", "TG0P"
         )) {
             gpuTempC = temperature
         }
@@ -1083,8 +1228,17 @@ final class PowerMonitor: ObservableObject {
         powerBalanceResidual = balance.residualWatts
         systemLoadAvailable = balance.systemLoadWatts != nil
         systemLoadWatts = balance.systemLoadWatts ?? 0
-        adapterInputWatts = balance.adapterInputWatts ?? 0
-        signedBatteryWatts = batteryPresent ? balance.signedBatteryWatts : nil
+        adapterInputWatts = isOnAC ? balance.adapterInputWatts : nil
+        // A residual from asynchronous SMC input and load has no measured
+        // direction. Keep it out of status, the alert engine and energy totals.
+        let atomic = balance.source == .powerTelemetry
+        signedBatteryWatts = batteryPresent && (atomic || battery.packBatteryPowerWatts != nil)
+            ? balance.signedBatteryWatts : nil
+        let source: ChargingSession.Source? = atomic
+            ? (battery.telemetryFreshness == .fresh ? .telemetry : nil)
+            : (battery.packBatteryPowerWatts == nil ? nil : .pack)
+        chargingTracker.observe(date: battery.observedAt, onAC: isOnAC && batteryPresent,
+                                level: battery.level, watts: signedBatteryWatts, source: source)
         batteryFlowWatts = abs(signedBatteryWatts ?? 0)
         if !batteryPresent { batteryFlowDirection = .unavailable }
         else if let signed = signedBatteryWatts {
@@ -1093,11 +1247,10 @@ final class PowerMonitor: ObservableObject {
             else { batteryFlowDirection = .idle }
         } else { batteryFlowDirection = .unknown }
         isCharging = batteryFlowDirection == .charging
-        isFullyCharged = batteryPresent && battery.isFullyCharged && !isCharging && batteryFlowDirection != .supplying
+        isFullyCharged = isOnAC && battery.isFullyCharged && batteryFlowDirection == .idle
         switch batteryFlowDirection {
         case .charging: batteryTimeText = battery.timeToFullDescription
-        case .supplying: batteryTimeText = isSupplementingAdapter ? "已接电源 · 电池补电" : (isOnAC ? "已接电源 · 电池供电" : battery.timeDescription)
-        case .idle: batteryTimeText = isFullyCharged ? "已充满" : "已接电源 · 未充电"
+        case .supplying, .idle: batteryTimeText = isOnAC ? chargingStatus.title : battery.timeDescription
         case .unknown: batteryTimeText = "电池流向待确认"
         case .unavailable: batteryTimeText = "无内置电池"
         }
@@ -1312,7 +1465,7 @@ final class PowerMonitor: ObservableObject {
 
     private func scheduleProcessRefreshIfNeeded() {
         let now = Date()
-        let interval = activityRequested && initialActivitySamples < 3 ? 2 : processInterval
+        let interval = activityRequested ? (initialActivitySamples < 2 ? 1.5 : 3.5) : processInterval
         guard processTask == nil, now.timeIntervalSince(lastProcessRefresh) >= interval else { return }
         lastProcessRefresh = now
         let sampler = insightsSampler
@@ -1340,6 +1493,14 @@ final class PowerMonitor: ObservableObject {
             if !condition { throw CheckFailure(message: message) }
         }
         var checks: [String] = []
+        let backgroundCadence = enhancedIntervalSeconds
+        for _ in 0..<8 {
+            setPanelVisible(true)
+            try check(enhancedIntervalSeconds == backgroundCadence && localTimerInterval == 2, "opening popover must keep enhanced stream")
+            setPanelVisible(false)
+            try check(enhancedIntervalSeconds == backgroundCadence && localTimerInterval >= 5, "closing popover must keep enhanced stream")
+        }
+        checks.append("eight popover cycles keep enhanced stream and switch local cadence")
         setPanelVisible(true, surface: "test-window")
         setPanelVisible(true)
         setPanelVisible(false)

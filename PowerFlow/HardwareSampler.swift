@@ -9,6 +9,11 @@ nonisolated struct ProcessorSnapshot: Sendable {
     let powerAvailability: Set<String>
     let samplingWindowStart: TimeInterval
     let samplingWindowEnd: TimeInterval
+    let cpuWindowStart: TimeInterval
+    let cpuWindowEnd: TimeInterval
+    let gpuWindowStart: TimeInterval
+    let gpuWindowEnd: TimeInterval
+    let cpuUsesCLPC: Bool
     let sampleDuration: TimeInterval
     let hasValidEnergySample: Bool
     let sampleStatus: String
@@ -163,7 +168,7 @@ actor HardwareSampler {
         // fallbacks and are never summed with an available aggregate.
         "wiPm", "PUSB", "PUS0", "PUS1", "PUS2",
         "TB0T", "TB1T", "TB2T",
-        "TCMz", "Tp0P", "Tp1P", "Te0P", "Te1P",
+        "TCMz", "Tp0P", "Tp1P", "Te0P", "Te1P", "TC0P", "TC0D", "TC0E", "TC0F", "TG0P",
         "Tg0P", "Tg1P", "Tg0D", "TG0D",
         "Ta0P", "Ta1P", "Ta0D", "Ta1D",
         "Tm0P", "Tm1P", "Tm0D", "Tm1D"
@@ -257,6 +262,11 @@ actor HardwareSampler {
             powerAvailability: availableDomains,
             samplingWindowStart: report.sampleStartTime,
             samplingWindowEnd: report.sampleEndTime,
+            cpuWindowStart: report.cpuWindowStart,
+            cpuWindowEnd: report.cpuWindowEnd,
+            gpuWindowStart: report.gpuWindowStart,
+            gpuWindowEnd: report.gpuWindowEnd,
+            cpuUsesCLPC: report.cpuUsesCLPC.boolValue,
             sampleDuration: report.sampleDuration,
             hasValidEnergySample: report.hasValidEnergySample.boolValue,
             sampleStatus: statusNames.indices.contains(statusIndex)

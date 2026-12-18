@@ -155,7 +155,7 @@ SOFTWARE.
 ## Stats
 
 - Project: https://github.com/exelban/stats
-- Reviewed revision: `cb141ae6ffe3dbf64b1273a213b79c63451e4912`
+- Reviewed revisions: `cb141ae6ffe3dbf64b1273a213b79c63451e4912`, `1cda8ce6076375aa2cbf4b89ec82792db4c806ad`
 - License: MIT
 - Reference: continuous counter sampling and native memory statistics.
 
@@ -186,6 +186,7 @@ SOFTWARE.
 ## macmon
 
 - Project: https://github.com/vladkens/macmon
+- macOS 27 AppleCLPC CPU counter reference: https://github.com/vladkens/macmon/blob/6ebbd71c2930f1b9a25a68eaf857dfd134ade606/src/clpc.rs
 - Reviewed revision: `6919d7781b6c55a6e3bedff83a210435837e1dfe`
 - License: MIT
 - Reference: continuous counter sampling and native memory statistics.

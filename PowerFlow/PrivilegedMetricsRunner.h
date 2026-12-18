@@ -19,6 +19,9 @@ typedef void (^MPFPrivilegedMetricsStateHandler)(
     NSString * _Nullable message
 );
 
+typedef void (^MPFFanReply)(BOOL success, NSInteger actualPercent, NSInteger remainingSeconds,
+                            NSString * _Nullable message);
+
 /// Connects to MacPowerFlow's launchd-managed metrics and restricted power helper.
 ///
 /// Only an explicit user action may allow installation. Automatic launches
@@ -31,6 +34,7 @@ typedef void (^MPFPrivilegedMetricsStateHandler)(
 
 @property (atomic, readonly) MPFPrivilegedMetricsRunnerState state;
 @property (atomic, readonly, getter=isRunning) BOOL running;
+@property (atomic, readonly) BOOL needsUpdate;
 
 - (void)startAllowingInstallation:(BOOL)allowInstallation
                    dataHandler:(MPFPrivilegedMetricsDataHandler)dataHandler
@@ -39,13 +43,20 @@ typedef void (^MPFPrivilegedMetricsStateHandler)(
 /// Applied to the next stream. Invalid intervals are rejected without side effects.
 - (BOOL)configureSamplingInterval:(NSInteger)seconds;
 
-/// Fixed pmset operation via an already installed v2 helper. Never installs/prompts.
+/// Fixed pmset operation via an already installed helper. Never installs/prompts.
 - (void)queryLowPowerModeForSource:(NSInteger)source
     completion:(void (^)(BOOL success, BOOL enabled, NSString * _Nullable message))completion
     NS_SWIFT_NAME(queryLowPowerMode(source:completion:));
 - (void)setLowPowerModeForSource:(NSInteger)source enabled:(BOOL)enabled
     completion:(void (^)(BOOL success, BOOL actualEnabled, NSString * _Nullable message))completion
     NS_SWIFT_NAME(setLowPowerMode(source:enabled:completion:));
+
+/// Dedicated, authenticated fan lease. No install or prompt. Replies on main.
+- (void)setFanBoostPercent:(NSInteger)percent durationSeconds:(NSInteger)seconds completion:(MPFFanReply)reply
+    NS_SWIFT_NAME(setFanBoost(percent:durationSeconds:completion:));
+- (void)queryFanBoostWithCompletion:(MPFFanReply)reply NS_SWIFT_NAME(queryFanBoost(completion:));
+- (void)recoverFanAutomaticWithCompletion:(MPFFanReply)reply NS_SWIFT_NAME(recoverFanAutomatic(completion:));
+- (void)disconnectFanControl;
 
 /// Stops only the current powermetrics stream and closes the XPC connection.
 /// The launchd registration remains installed so the next app launch is

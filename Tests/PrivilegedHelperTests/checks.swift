@@ -12,6 +12,7 @@
         }
     }
     static func main() async {
+        do { try FanBoostChecks.run() } catch { fatalError("fan simulation failed: \(error)") }
         for interval in [2, 5, 10] {
             let arguments = MPFPrivilegedService.samplingArguments(intervalSeconds: interval)!
             require(arguments[3] == String(interval * 1000), "actual powermetrics sample-rate")

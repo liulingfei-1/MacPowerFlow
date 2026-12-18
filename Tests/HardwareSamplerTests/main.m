@@ -5,6 +5,7 @@
 static BOOL failSubscription = NO;
 static BOOL failSample = NO;
 static NSArray *fixtureChannels;
+static NSArray *absoluteChannels;
 static int subscriptionAttempts;
 // Independent SMC fixtures prove transport failure cannot erase thermal/fan data.
 double SMCGetFloatValue(io_connect_t connection, const char *key) {
@@ -27,7 +28,7 @@ IOReportSubscriptionRef IOReportCreateSubscription(void *a, CFMutableDictionaryR
     return failSubscription ? NULL : (IOReportSubscriptionRef)CFBridgingRetain(@{});
 }
 CFDictionaryRef IOReportCreateSamples(IOReportSubscriptionRef a, CFDictionaryRef b, void *c) {
-    return failSample ? NULL : CFBridgingRetain(@{@"baseline": @YES});
+    return failSample ? NULL : CFBridgingRetain(@{@"IOReportChannels": absoluteChannels ?: @[]});
 }
 CFDictionaryRef IOReportCreateSamplesDelta(CFDictionaryRef a, CFDictionaryRef b, void *c) {
     return CFBridgingRetain(@{@"IOReportChannels": fixtureChannels ?: @[]});
@@ -49,6 +50,71 @@ static void advanceBaseline(void) {
 static NSDictionary *channel(NSString *name, int64_t value, NSString *unit) {
     return @{@"group": @"Energy Model", @"name": name, @"value": @(value), @"unit": unit};
 }
+static NSDictionary *timed(NSString *name, int64_t value, uint64_t id, uint64_t stamp) {
+    IOReportElement e = {.provider_id = 42, .channel_id = id, .timestamp = stamp,
+                         .channel_type = {.report_format = kIOReportFormatSimple, .nelements = 1}};
+    NSMutableDictionary *result = [channel(name, value, @"mJ") mutableCopy];
+    result[@"RawElements"] = [NSData dataWithBytes:&e length:sizeof(e)];
+    return result;
+}
+static NSDictionary *clpc(int64_t nanojoules) {
+    return @{@"group": @"CLPC", @"name": @"CPU Energy", @"value": @(nanojoules), @"unit": @"nJ"};
+}
+static void verifyEnergyWindows(void) {
+    uint64_t second = llround(1 / secondsFromTicks(1));
+    uint64_t end = mach_absolute_time() - second;
+    uint64_t start = end - 5 * second;
+    [IOReportWrapper resetSamplingBaseline];
+    absoluteChannels = @[timed(@"CPU Energy", 0, 1, start),
+                         timed(@"GPU Energy", 0, 2, end - 2 * second)];
+    assert([IOReportWrapper fetchIOReportData].sampleStatus == MPFSampleBaseline);
+    // Five seconds of CPU energy arrive in a two-second polling interval.
+    fixtureChannels = @[timed(@"CPU Energy", 20000, 1, start),
+                        timed(@"GPU Energy", 2000, 2, end - 2 * second)];
+    absoluteChannels = @[timed(@"CPU Energy", 20000, 1, end),
+                         timed(@"GPU Energy", 2000, 2, end)];
+    advanceBaseline();
+    IOReportData delayed = [IOReportWrapper fetchIOReportData];
+    assert(fabs(delayed.cpuPower - 4) < 0.001 && fabs(delayed.gpuPower - 1) < 0.001);
+    assert(fabs(delayed.cpuWindowEnd - delayed.cpuWindowStart - 5) < 0.001);
+    assert(fabs(delayed.gpuWindowEnd - delayed.gpuWindowStart - 2) < 0.001);
+    assert(fabs(delayed.sampleEndTime - delayed.cpuWindowEnd - 1) < 0.2);
+    // Frozen CPU clock alongside a freshly reported, genuine idle GPU.
+    fixtureChannels = @[timed(@"CPU Energy", 0, 1, end), timed(@"GPU Energy", 0, 2, end)];
+    absoluteChannels = @[timed(@"CPU Energy", 20000, 1, end),
+                         timed(@"GPU Energy", 2000, 2, end + second)];
+    advanceBaseline();
+    IOReportData frozen = [IOReportWrapper fetchIOReportData];
+    assert(frozen.powerAvailabilityMask == MPFPowerGPU && frozen.gpuPower == 0);
+    // A delayed half-hour batch must never be charged to the current poll.
+    [IOReportWrapper resetSamplingBaseline];
+    absoluteChannels = @[timed(@"CPU Energy", 100, 1, end - 1800 * second)];
+    [IOReportWrapper fetchIOReportData];
+    absoluteChannels = @[timed(@"CPU Energy", 3350100, 1, end)];
+    fixtureChannels = @[timed(@"CPU Energy", 3350000, 1, end - 1800 * second)];
+    advanceBaseline();
+    IOReportData stale = [IOReportWrapper fetchIOReportData];
+    assert(!(stale.powerAvailabilityMask & MPFPowerCPU) && !stale.hasValidEnergySample);
+    fixtureChannels = @[timed(@"CPU Energy", 1000, 1, end)];
+    absoluteChannels = @[timed(@"CPU Energy", 3351100, 3, end + second)];
+    advanceBaseline();
+    assert(![IOReportWrapper fetchIOReportData].hasValidEnergySample);
+    absoluteChannels = nil;
+    assert(clpcCPUIdentifier(@"com.apple.driver.AppleT6000CLPCv3", 27) == 0x1047479059ULL);
+    assert(!clpcCPUIdentifier(@"com.apple.driver.AppleT6000CLPCv3", 26));
+    assert(!clpcCPUIdentifier(@"com.apple.driver.AppleT6000CLPCv3", 28));
+    assert(!clpcCPUIdentifier(@"com.apple.driver.UnknownCLPC", 27));
+    fixtureChannels = @[channel(@"CPU Energy", 2000, @"mJ"), clpc(11000000000LL)];
+    advanceBaseline();
+    IOReportData direct = [IOReportWrapper fetchIOReportData];
+    assert(direct.cpuUsesCLPC && fabs(direct.cpuPower * direct.sampleDuration - 11) < 1e-6);
+    assert(direct.cpuWindowStart == direct.sampleStartTime && direct.cpuWindowEnd == direct.sampleEndTime);
+    fixtureChannels = @[channel(@"CPU Energy", 0, @"mJ"), channel(@"eCPUs Energy", 1000, @"mJ"), clpc(-1)];
+    advanceBaseline();
+    IOReportData fallback = [IOReportWrapper fetchIOReportData];
+    assert(!fallback.cpuUsesCLPC && fallback.cpuPower == 0 && (fallback.powerAvailabilityMask & MPFPowerCPU));
+    puts("PASS: independent CPU/GPU windows, frozen and delayed counters, channel mismatch, CLPC selection and fallback");
+}
 int main(void) { @autoreleasepool {
     assert(validFanRPM(NAN) == 0 && validFanRPM(INFINITY) == 0 && validFanRPM(2100) == 2100);
     assert(isUsableSampleWindow(2, 2));
@@ -68,7 +134,7 @@ int main(void) { @autoreleasepool {
     IOReportData valid = [IOReportWrapper fetchIOReportData];
     assert(valid.hasValidEnergySample && valid.sampleStatus == MPFSampleAvailable);
     assert((valid.powerAvailabilityMask & (MPFPowerCPU | MPFPowerGPU)) == (MPFPowerCPU | MPFPowerGPU));
-    assert(valid.gpuPower == 0 && fabs(valid.cpuPower - 2) < 0.1);
+    assert(valid.gpuPower == 0 && fabs(valid.cpuPower * valid.sampleDuration - 4) < 1e-6);
     assert(!(valid.powerAvailabilityMask & MPFPowerANE));
     assert(valid.sampleDuration > 1.9 && valid.sampleEndTime > valid.sampleStartTime);
 
@@ -84,6 +150,7 @@ int main(void) { @autoreleasepool {
     assert(!(unknown.powerAvailabilityMask & MPFPowerCPU));
     assert(unknown.powerAvailabilityMask & MPFPowerGPU);
     assert(unknown.hasValidEnergySample && !(unknown.powerAvailabilityMask & MPFPowerANE));
+    verifyEnergyWindows();
 
     advanceBaseline(); gPreviousTime -= 31;
     assert([IOReportWrapper fetchIOReportData].sampleStatus == MPFSampleReset);

@@ -38,7 +38,7 @@ private nonisolated final class BatteryTelemetryTracker: @unchecked Sendable {
 
 nonisolated struct BatterySnapshot: Sendable {
     var isPresent = false
-    var level = 0
+    var level: Int?
     var isCharging = false
     var isFullyCharged = false
     var isOnAC = false
@@ -102,8 +102,8 @@ nonisolated struct BatterySnapshot: Sendable {
         if isCharging {
             return formattedMinutes(timeToFullMinutes)
         }
-        if isSupplementingAdapter { return "已接电源 · 电池补电" }
-        if isFullyCharged { return "已充满" }
+        if isSupplementingAdapter { return "接电中 · 电池输出" }
+        if isOnAC && isFullyCharged { return "已充满" }
         if isOnAC { return "已接电源 · 未充电" }
         return formattedMinutes(timeToEmptyMinutes)
     }
@@ -162,10 +162,9 @@ enum BatteryReader {
         result.isPresent = true
         let rawRegistryLevel = property("CurrentCapacity")
         let nestedRegistryLevel = batteryData["CurrentCapacity"]
-        let registryLevel = int(rawRegistryLevel) ?? int(nestedRegistryLevel)
         result.reportedLevel = reportedBatteryLevel(rawRegistryLevel, nestedRegistryLevel)
         result.level = normalizedLevel(
-            registryLevel: registryLevel,
+            registryLevel: result.reportedLevel,
             powerSourceCurrent: powerSource.currentCapacity,
             powerSourceMaximum: powerSource.maximumCapacity
         )
@@ -190,11 +189,8 @@ enum BatteryReader {
         result.reportedCurrentCapacityMAh = reportedNonnegativeInteger(
             property("AppleRawCurrentCapacity"), batteryData["AppleRawCurrentCapacity"],
             batteryData["RemainingCapacity"])
-        result.cycleCount = firstInt("CycleCount")
-        let rawCurrent = firstInt("AppleRawCurrentCapacity")
-        result.currentCapacityMAh = rawCurrent > 0
-            ? rawCurrent
-            : (int(batteryData["RemainingCapacity"]) ?? 0)
+        result.cycleCount = result.reportedCycleCount ?? 0
+        result.currentCapacityMAh = result.reportedCurrentCapacityMAh ?? 0
 
         let rawMax = firstInt("AppleRawMaxCapacity")
         let fullCharge = firstInt("FullChargeCapacity")
@@ -335,8 +331,8 @@ enum BatteryReader {
         var isCharging = false
         var isFullyCharged = false
         var isOnAC = false
-        var currentCapacity = 0
-        var maximumCapacity = 0
+        var currentCapacity: Int?
+        var maximumCapacity: Int?
         var timeToFullMinutes = 0
         var timeToEmptyMinutes = 0
     }
@@ -366,8 +362,8 @@ enum BatteryReader {
                 isFullyCharged: bool(description["Is Charged"]) ?? false,
                 isOnAC: (description["Power Source State"] as? String)
                     == "AC Power",
-                currentCapacity: int(description["Current Capacity"]) ?? 0,
-                maximumCapacity: int(description["Max Capacity"]) ?? 0,
+                currentCapacity: reportedNonnegativeInteger(description["Current Capacity"]),
+                maximumCapacity: reportedNonnegativeInteger(description["Max Capacity"]),
                 timeToFullMinutes: int(description["Time to Full Charge"]) ?? 0,
                 timeToEmptyMinutes: int(description["Time to Empty"]) ?? 0
             )
@@ -375,15 +371,16 @@ enum BatteryReader {
         return PowerSourceState()
     }
 
-    nonisolated private static func normalizedLevel(
+    nonisolated static func normalizedLevel(
         registryLevel: Int?,
-        powerSourceCurrent: Int,
-        powerSourceMaximum: Int
-    ) -> Int {
+        powerSourceCurrent: Int?,
+        powerSourceMaximum: Int?
+    ) -> Int? {
         if let registryLevel, (0...100).contains(registryLevel) {
             return registryLevel
         }
-        guard powerSourceCurrent >= 0, powerSourceMaximum > 0 else { return 0 }
+        guard let powerSourceCurrent, let powerSourceMaximum, powerSourceMaximum > 0,
+              (0...powerSourceMaximum).contains(powerSourceCurrent) else { return nil }
         return min(
             100,
             max(0, Int((Double(powerSourceCurrent) / Double(powerSourceMaximum) * 100).rounded()))

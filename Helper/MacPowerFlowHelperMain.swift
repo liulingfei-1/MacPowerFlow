@@ -420,6 +420,19 @@ private final class MetricsCoordinator {
         var environmentPointers =
             environmentStorage.map { Optional($0) } + [nil]
         var processIdentifier: pid_t = 0
+        // The helper handles exit signals to release active fan overrides.
+        // Do not let powermetrics inherit SIG_IGN or the guardian's pipe ends.
+        var attributes: posix_spawnattr_t?
+        try requireSpawnSuccess(posix_spawnattr_init(&attributes), operation: "Initialize spawn attributes")
+        defer { posix_spawnattr_destroy(&attributes) }
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for number in [SIGHUP, SIGINT, SIGTERM] { sigaddset(&defaults, number) }
+        try requireSpawnSuccess(posix_spawnattr_setsigdefault(&attributes, &defaults),
+                                operation: "Restore child exit signals")
+        let flags = Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        try requireSpawnSuccess(posix_spawnattr_setflags(&attributes, flags),
+                                operation: "Set child signal and descriptor policy")
 
         // No POSIX_SPAWN_SETPGROUP flag is used. powermetrics intentionally
         // inherits the helper's process group so lifecycle signals remain
@@ -432,7 +445,7 @@ private final class MetricsCoordinator {
                         &processIdentifier,
                         path,
                         &fileActions,
-                        nil,
+                        &attributes,
                         arguments.baseAddress!,
                         environment.baseAddress!
                     )
@@ -908,6 +921,20 @@ private final class MetricsConnectionService:
         }, reply: reply)
     }
 
+    func setFanBoost(percent: Int, durationSeconds: Int, withReply reply: @escaping FanBoostReply) {
+        FanBoostCoordinator.shared.request(owner: ownerIdentifier, preset: (percent, durationSeconds),
+            connected: { [weak self] in self?.currentConnection() != nil }, reply: reply)
+    }
+
+    func recoverFanAutomatic(withReply reply: @escaping FanBoostReply) {
+        FanBoostCoordinator.shared.recover(connected: { [weak self] in self?.currentConnection() != nil }, reply: reply)
+    }
+
+    func queryFanBoost(withReply reply: @escaping FanBoostReply) {
+        FanBoostCoordinator.shared.request(owner: ownerIdentifier, preset: nil,
+            connected: { [weak self] in self?.currentConnection() != nil }, reply: reply)
+    }
+
     func stopSampling(
         withReply reply: @escaping (Bool, String?) -> Void
     ) {
@@ -918,10 +945,11 @@ private final class MetricsConnectionService:
     }
 
     func connectionWasInvalidated() {
-        MetricsCoordinator.shared.stop(owner: ownerIdentifier)
         connectionLock.lock()
         connection = nil
         connectionLock.unlock()
+        FanBoostCoordinator.shared.disconnected(owner: ownerIdentifier)
+        MetricsCoordinator.shared.stop(owner: ownerIdentifier)
     }
 
     private func currentConnection() -> NSXPCConnection? {
@@ -1005,6 +1033,12 @@ private enum MacPowerFlowHelperMain {
     static func main() {
         do {
             let configuration = try HelperConfiguration.load()
+            let mode = CommandLine.arguments.dropFirst()
+            let continuous = mode.elementsEqual(["--continuous-fan-guard"])
+            if continuous || mode.elementsEqual(["--fan-guard"]) {
+                exit(FanBoostGuard.run(continuous: continuous))
+            }
+            FanBoostCoordinator.shared.installLifecycleProtection()
             let listener = NSXPCListener(
                 machServiceName: MPFPrivilegedService.machServiceName
             )
