@@ -13,7 +13,7 @@ MacPowerFlow 是一个开源的 Mac 功耗监视器。平时，菜单栏显示�
 
 如果你想知道接着充电器为什么还在掉电，或者想比较一次编译、视频导出前后的功耗变化，可以从这里看起。
 
-[下载通用版 1.9.1](https://github.com/liulingfei-1/MacPowerFlow/releases/download/v1.9.1/MacPowerFlow-1.9.1.zip) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/liulingfei-1/MacPowerFlow/issues) · [开发文档](docs/DEVELOPMENT.md)
+[下载通用版 1.9.2](https://github.com/liulingfei-1/MacPowerFlow/releases/download/v1.9.2/MacPowerFlow-1.9.2.zip) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/liulingfei-1/MacPowerFlow/issues) · [开发文档](docs/DEVELOPMENT.md)
 
 <p align="center">
   <a href="docs/images/overview-light.png"><img src="docs/images/overview-light.png" width="47%" alt="浅色菜单栏概览，显示电源适配器、整机和电池之间的功率流向"></a>
@@ -26,11 +26,11 @@ MacPowerFlow 是一个开源的 Mac 功耗监视器。平时，菜单栏显示�
   <sub>截图使用示例数据。可用读数和调速选项因机型及系统版本而异。点击图片可查看大图。</sub>
 </p>
 
-**1.9.1** 增加风扇连续运行、20 秒试转和单独恢复自动的入口，改进风扇模式延迟生效时的确认和恢复流程。支持按应用查看 CPU 功率并请求应用正常退出。概览缩至 396 × 495 点，打开或关闭面板时保持增强采样连接。完整说明见[更新记录](CHANGELOG.md)。
+**1.9.2** 在[电池与供电](#电池与供电)中为未充电和慢充原因码添加中文说明。说明会随电池状态更新，原始数字可选中复制。详见[更新记录](CHANGELOG.md)。
 
 ## 安装
 
-1.9.1 的通用安装包适用于 **macOS 13 或更新版本的 Apple 芯片和 Intel Mac**。主程序、增强服务和安装器都包含两种架构。读数和调速能力取决于机型、系统与固件。
+1.9.2 的通用安装包适用于 **macOS 13 或更新版本的 Apple 芯片和 Intel Mac**。主程序、增强服务和安装器都包含两种架构。读数和调速能力取决于机型、系统与固件。
 
 | 机型或条件 | 可用功能 |
 | --- | --- |
@@ -115,6 +115,14 @@ brew upgrade --cask macpowerflow
 
 <p align="center">
   <a href="docs/images/charging.png"><img src="docs/images/charging.png" width="760" alt="电池电量为 62%，本次接电增加 8 个百分点，累计充入 5.11 Wh，下方显示最近 15 分钟的电池功率"></a>
+</p>
+
+展开“供电档位与诊断码”，就能看到每个未充电或慢充原因码的中文说明。原始数字可选中复制。说明会随采样更新，无法确定原因时会提示如何核对。
+
+下图中，系统报告电池已充满，电池功率为 0 W，因此 `4194305` 旁显示“电池已充满，系统已停止充电，无需处理。”同一个码在不同供电状态下可能有不同解释。详见[充电诊断说明](docs/TECHNICAL.md#充电与采样窗口)。
+
+<p align="center">
+  <a href="docs/images/charging-diagnosis.png"><img src="docs/images/charging-diagnosis.png" width="760" alt="满电时电池功率为 0 W，未充电原因码 4194305 旁显示充电已完成、无需处理"></a>
 </p>
 
 “本次接电”记录电量变化、累计充入和累计输出。曲线最多显示最近 15 分钟。拔线后可以回看上一段，重启和唤醒后重新统计。缺测区间不会计入能量。

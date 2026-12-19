@@ -70,6 +70,8 @@ nonisolated struct BatterySnapshot: Sendable {
     var telemetryLastChangedAt: Date?
     var pdProfiles: [USBPowerDeliveryProfile] = []
     var currentPDProfileIndex: Int?
+    var optimizedChargingEngaged = false
+    var externalChargeCapable: Bool?
     var chargerNotChargingReason: Int?
     var chargerSlowChargingReason: Int?
     var chargerThermallyLimitedTime: Double?
@@ -230,6 +232,8 @@ enum BatteryReader {
                                            current: milliamps / 1000)
         }
         result.currentPDProfileIndex = int(adapter["UsbHvcHvcIndex"])
+        result.optimizedChargingEngaged = powerSource.optimizedChargingEngaged
+        result.externalChargeCapable = bool(property("ExternalChargeCapable"))
         result.chargerNotChargingReason = int(chargerData["NotChargingReason"])
         result.chargerSlowChargingReason = int(chargerData["SlowChargingReason"])
         result.chargerThermallyLimitedTime = numberValue(chargerData["TimeChargingThermallyLimited"])
@@ -328,6 +332,7 @@ enum BatteryReader {
     }
 
     private nonisolated struct PowerSourceState {
+        var optimizedChargingEngaged = false
         var isCharging = false
         var isFullyCharged = false
         var isOnAC = false
@@ -358,6 +363,7 @@ enum BatteryReader {
             }
 
             return PowerSourceState(
+                optimizedChargingEngaged: bool(description["Optimized Battery Charging Engaged"]) ?? false,
                 isCharging: bool(description["Is Charging"]) ?? false,
                 isFullyCharged: bool(description["Is Charged"]) ?? false,
                 isOnAC: (description["Power Source State"] as? String)

@@ -45,6 +45,10 @@ CPU/GPU 记录有独立来源、质量和时间窗口，不借用整机时间窗
 
 ## 充电与采样窗口
 
+“供电档位与诊断码”逐项显示 `ChargerData.NotChargingReason` 和 `SlowChargingReason` 的非零原始值。说明随电池功率和系统状态更新。系统报告已充满且电池功率接近零时，停止充电属正常现象。恢复充电后，即使仍读到未充电码，也优先说明当前正在充入。慢充标记本身无法定位线缆、充电器或温度问题。
+
+电池接电闲置时，优先查看系统明确报告的 `ExternalChargeCapable` 和 `Optimized Battery Charging Engaged`。没有明确结论时，参考 [BatteryStatus](https://github.com/lowbmoe/BatteryStatus/blob/HEAD/Sources/BatteryCore/Model/AppleTelemetry.swift) 和 [Asahi Linux 电源驱动](https://github.com/AsahiLinux/linux/blob/asahi/drivers/power/supply/macsmc-power.c) 里的充电上限或暂停标记，仅提示可能性。苹果未公开完整的原因码对照表，同一个值在不同状态下可能有不同解释。
+
 接电统计保存在内存中。应用在启动、接电和唤醒时开始新一段，拔电后保留上一段。曲线最多保留 15 分钟及 600 个点，累计能量独立更新。功率用带符号的电池读数，同源有效相邻点最多相隔 12 秒。充放电反转时按线性插值在过零点拆分积分。读数缺失、来源切换和长间隔均不跨段估算。电量变化按两端百分比相减。
 
 macOS 27 上已知 AppleCLPC 驱动优先使用按需更新的 CPU 能量计数。IOReport 能量模型提供原始元素时间戳时，以对应提供者和通道的时间差计算功率。冻结、重置或异常窗口不会直接转换为功率。导出记录分别保存 CPU、GPU 的采样窗口和来源。

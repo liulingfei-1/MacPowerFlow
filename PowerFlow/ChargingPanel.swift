@@ -32,7 +32,7 @@ struct ChargingPanel: View {
         case .full:
             "系统报告充电已完成。此时适配器主要为电脑供电。"
         case .waiting:
-            "已接电源，电池暂未充电。可在系统电池菜单检查优化充电、充电上限或慢充提示。"
+            "已接电源，电池暂未充电。可在系统电池菜单查看充电状态。"
         case .assisting:
             "适配器和电池正在共同供电。如果电量持续下降，可降低负载，或检查充电器和线缆的供电能力。"
         case .drainingOnAC:
@@ -55,6 +55,11 @@ struct ChargingPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let battery = model.latestBattery {
+                let diagnostics = ChargingDiagnostic.entries(
+                    status: status, onAC: model.isOnAC,
+                    notCharging: battery.chargerNotChargingReason, slow: battery.chargerSlowChargingReason,
+                    optimized: battery.optimizedChargingEngaged, chargeCapable: battery.externalChargeCapable
+                )
                 HStack {
                     Label(status.title, systemImage: icon).font(.headline).foregroundStyle(tint)
                     if model.batteryPresent {
@@ -77,25 +82,31 @@ struct ChargingPanel: View {
                         reading(batteryLabel, watts(model.signedBatteryWatts.map(abs)), color: tint)
                     }
                 }
-                Text(guidance).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if model.isOnAC && (!battery.pdProfiles.isEmpty || battery.chargerNotChargingReason != nil || battery.chargerSlowChargingReason != nil) {
+                let summary = diagnostics.first { $0.kind == .notCharging && status == .waiting }
+                Text(expanded ? guidance : (summary?.explanation ?? guidance))
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if model.isOnAC && (!battery.pdProfiles.isEmpty || !diagnostics.isEmpty) {
                     DisclosureGroup("供电档位与诊断码", isExpanded: $expanded) {
                         VStack(alignment: .leading, spacing: 6) {
                             if let profile = battery.currentPDProfile {
-                                Text(String(format: "当前档位  %.1f V × %.2f A", profile.voltage, profile.current))
+                                Text(String(format: "当前档位  %.1f V × %.2f A（供电上限）", profile.voltage, profile.current))
                             }
                             if !battery.pdProfiles.isEmpty {
-                                Text("可用档位  " + battery.pdProfiles.map { String(format: "%.1f V / %.2f A", $0.voltage, $0.current) }.joined(separator: "、"))
+                                let profiles = battery.pdProfiles.map {
+                                    String(format: "%.1f\u{00a0}V\u{00a0}/\u{00a0}%.2f\u{00a0}A", $0.voltage, $0.current)
+                                }
+                                Text("可用档位  " + profiles.joined(separator: "、"))
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            if let reason = battery.chargerNotChargingReason, reason != 0 {
-                                Text("未充电原因码  \(reason)")
+                            ForEach(diagnostics) { diagnostic in
+                                diagnosticRow(diagnostic)
                             }
-                            if let reason = battery.chargerSlowChargingReason, reason != 0 {
-                                Text("慢充原因码  \(reason)")
-                            }
-                            Text("档位表示供电上限。系统原始码仅供排查，具体原因请查看电池状态菜单。")
-                                .foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+                    }
+                    if !expanded, status == .charging,
+                       let slow = diagnostics.first(where: { $0.kind == .slow }) {
+                        Text(slow.explanation).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else {
@@ -106,6 +117,24 @@ struct ChargingPanel: View {
                 connection(session, active: model.chargingTracker.current != nil)
             }
         }
+    }
+
+    private func diagnosticRow(_ diagnostic: ChargingDiagnostic) -> some View {
+        let code = HStack(spacing: 6) {
+            Text(diagnostic.kind.rawValue).fontWeight(.medium)
+            Text(verbatim: String(diagnostic.code)).monospacedDigit().textSelection(.enabled)
+        }
+        let explanation = Text(diagnostic.explanation).foregroundStyle(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                code
+                explanation
+            }.fixedSize()
+            VStack(alignment: .leading, spacing: 3) {
+                code
+                explanation.fixedSize(horizontal: false, vertical: true)
+            }
+        }.accessibilityElement(children: .combine)
     }
 
     private func reading(_ label: String, _ value: String, color: Color = .primary) -> some View {
