@@ -201,4 +201,4 @@ macOS 27 上还会接收系统提供的应用自身诊断报告，用于了解 M
 
 MacPowerFlow 参考了 [macpow](https://github.com/k06a/macpow)、[MacMonitor](https://github.com/ryyansafar/MacMonitor)、[Powerflow](https://github.com/lzt1008/powerflow)、[WhatBattery](https://github.com/darrylmorley/whatbattery)、[mactop](https://github.com/metaspartan/mactop)、[macmon](https://github.com/vladkens/macmon) 和 [Stats](https://github.com/exelban/stats) 的实现与经验。
 
-项目采用 [MIT License](LICENSE)。第三方版权与许可保留在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，也随应用一起分发。
+项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。第三方版权与许可保留在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，也随应用一起分发。
